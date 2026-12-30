@@ -49,4 +49,4 @@ uv run --no-project python -I tools/run_checks.py --preset cpu --levels L0,L1,L2
 ## Platform and performance tests
 
 - [Platform CLI scenarios](../tests/platform/README.md) run the `L4` scenarios on Android and iOS devices, through wrappers that stand in for `edge0-infer` on the host, and on Windows directly.
-- [Measurement tools](../tests/perf/README.md) produce the performance reports described in [Benchmarking](benchmarking.md); measurements are not part of the test levels.
+- [Measurement tools](../tests/perf/README.md) produce performance reports; measurements are not part of the test levels.

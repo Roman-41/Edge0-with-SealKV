@@ -100,7 +100,7 @@ These flags select inputs and outputs of one command and are not part of the con
 | `run` | `--user <text>`, `--user-file <file>`, `--system <text>`, `--tokens <json>`, `--turns <json>` (a scripted conversation), `--replay <blocks.json>` (repeat recorded blocks on their recorded devices: a prefill block must name a policy candidate, a decode block the decode device, and a missing device means the configured one), `--out <dir>` (write tokens and results) |
 | `chat` | `--system <text>`, `--no-warmup`, `--out <dir>` |
 | `serve` | `--host`, `--port`, `--alias`, `--no-warmup`, `--max-body-bytes`, `--write-timeout-seconds`, `--session-idle-seconds`, `--out`; see the [server guide](local-server.md) |
-| `bench` | `--user-file <file>`, `--tokens <json>`, `--turns <json>`, `--warmup <n>`, `--ntok <n>`, `--runs <n>`, `--breakdown`; see [Benchmarking](benchmarking.md) |
+| `bench` | `--user-file <file>`, `--tokens <json>`, `--turns <json>`, `--warmup <n>`, `--ntok <n>`, `--runs <n>`, `--breakdown`; see the SealKV reports in `docs/` |
 | `tokenize`, `prompt` | `--user <text>`, `--system <text>`, `--thinking on\|off`, `--pieces`, `--parse-special`, `--tokens` |
 | `info` | `--probe` (initialize each device) |
 | `inspect` | `--digest` (verify file digests), `--json` |

@@ -45,7 +45,7 @@ creating a session, changing its state, or entering request counters (401s are r
 ## Delegated models
 
 A model directory whose `model.json` has no `format_version` (so it is not an Edge0 asset manifest) and has a registered delegated `model_name`, such
-as [Edge0 145B](edge0-145b.md) (`edge0_145b`) and [Edge0 120B](edge0-120b.md) (`edge0_120b`), runs on the external engine edge0-strata
+as [Edge0 145B](edge0-145b.md) (`edge0_145b`), runs on the external engine edge0-strata
 instead of the native library. `serve` then starts edge0-strata on a free loopback port, waits
 until it is ready, and only then prints the `Listening:` line. It acts as a proxy:
 
@@ -85,7 +85,7 @@ until it is ready, and only then prints the `Listening:` line. It acts as a prox
   `--strata-arg <argument>` (repeatable) passes one word of edge0-strata's engine command
   line, appended in order after the launch template's arguments; an option the template
   already sets, `--max-context` (use `--context`) and an empty value are rejected before
-  anything starts. See Options for [Edge0 145B](edge0-145b.md#options) and [Edge0 120B](edge0-120b.md#options) for its uses and an example.
+  anything starts. See Options for [Edge0 145B](edge0-145b.md#options) for its uses and an example.
 - If edge0-strata cannot be found, has an unsupported launch contract version, fails to
   start, exits before it is ready or is not ready in time, `serve` exits with an error
   before listening. If it exits later, generation requests and `/health` return 503.

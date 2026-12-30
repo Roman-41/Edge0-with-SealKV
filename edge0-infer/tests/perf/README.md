@@ -4,7 +4,7 @@ Python scripts (standard library only, run with `uv run --no-project python -I <
 reference CLI and compare measurements across runs, builds and machines. They only call `edge0-infer`; nothing
 here is linked into the engine.
 
-To measure performance on macOS or Android, start with [Benchmarking](../../docs/benchmarking.md): commands,
+To measure SealKV performance, start with the reports in `docs/`: commands,
 recommended settings and reference figures. This page is the developer reference for the scripts.
 
 | Script | Purpose |

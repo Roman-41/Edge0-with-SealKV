@@ -9,9 +9,7 @@ Edge0 runs them on this engine rather than on `edge0-infer`'s own engine.
 
 You normally do not start this engine yourself: `edge0-infer serve` and `edge0-infer chat`
 start it, wait until it is ready and talk to it on a loopback port. See
-[`edge0-infer/docs/edge0-145b.md`](../edge0-infer/docs/edge0-145b.md) and
-[`edge0-infer/docs/edge0-120b.md`](../edge0-infer/docs/edge0-120b.md) for those commands and
-[`docs/models/edge0-145b.md`](../docs/models/edge0-145b.md) for the models.
+[`edge0-infer/docs/edge0-145b.md`](../edge0-infer/docs/edge0-145b.md) for those commands.
 
 ## Origin
 

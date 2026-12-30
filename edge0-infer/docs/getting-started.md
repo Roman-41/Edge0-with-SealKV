@@ -8,12 +8,12 @@ From a fresh clone to a chat and a local OpenAI- and Anthropic-compatible server
 
 | Model | Engine | Hardware | Where the engine is |
 | --- | --- | --- | --- |
-| Edge0 35B | Native engine | Metal, CPU or Vulkan on macOS, iOS, Android, Linux and Windows | this directory, also usable in process through the [native API](native-api.md) |
+| Edge0 35B | Native engine | Metal, CPU or Vulkan on macOS, iOS, Android, Linux and Windows | this directory |
 | Edge0 145B, Edge0 120B | edge0-strata | NVIDIA GPU (CUDA 13) on Linux and Windows, or Metal on macOS (Apple Silicon) | `edge0-strata/` in the Edge0 repository; `edge0-infer` starts it as a separate process |
 
 [Architecture](architecture.md) describes how the two layers work together.
 
-Edge0 35B is verified on macOS on Apple silicon (Metal and CPU), on Android (CPU, PKR110), on Windows (CPU on an Intel Core i5-12400; Vulkan on an NVIDIA GeForce RTX 4070 SUPER) and on iOS (Metal, iPhone 17 Pro Max); measured speed and memory are under [Benchmarking](benchmarking.md#reference-figures). The measured speed of Edge0 145B and Edge0 120B is on their model page, `docs/models/edge0-145b.md` in the Edge0 repository. The macOS measurements were taken on an Apple M2 Ultra.
+Edge0 35B is verified on macOS on Apple silicon (Metal and CPU), on Android (CPU, PKR110), on Windows (CPU on an Intel Core i5-12400; Vulkan on an NVIDIA GeForce RTX 4070 SUPER) and on iOS (Metal, iPhone 17 Pro Max); SealKV measurements for Edge0 145B NVFP4 are in [`docs/SEALKV_IMPL.md`](../../docs/SEALKV_IMPL.md).
 
 ## Requirements
 
@@ -97,7 +97,7 @@ These models come as released model folders, one model and one expert format per
    build/cpu/bin/edge0-infer inspect --model "$EDGE0_145B" --json
    ```
 
-[Edge0 145B](edge0-145b.md) and [Edge0 120B](edge0-120b.md) list the files of a folder, the options and the limits of each model.
+[Edge0 145B](edge0-145b.md) lists the files of a folder, the options and the limits.
 
 ## Run one prompt
 
@@ -134,7 +134,7 @@ Each line is one turn. Answers go to standard output; thinking text and status l
 
 Ctrl-C stops the current answer; the conversation can continue.
 
-For Edge0 145B and Edge0 120B, `chat` starts edge0-strata and takes the same commands; see Chat for [Edge0 145B](edge0-145b.md#chat) and [Edge0 120B](edge0-120b.md#chat):
+For Edge0 145B and Edge0 120B, `chat` starts edge0-strata and takes the same commands; see Chat for [Edge0 145B](edge0-145b.md#chat):
 
 ```sh
 build/cpu/bin/edge0-infer chat --model "$EDGE0_145B"
@@ -155,7 +155,7 @@ uv run --no-project --with openai==3.26.1 python examples/openai_client.py --mod
 
 Endpoints, request fields and limits are in the [server guide](local-server.md).
 
-For Edge0 145B and Edge0 120B, `serve` starts edge0-strata and forwards generation requests to it; clients use the model name `edge0_145b` or `edge0_120b`. See Serve for [Edge0 145B](edge0-145b.md#serve) and [Edge0 120B](edge0-120b.md#serve):
+For Edge0 145B and Edge0 120B, `serve` starts edge0-strata and forwards generation requests to it; clients use the model name `edge0_145b` or `edge0_120b`. See Serve for [Edge0 145B](edge0-145b.md#serve):
 
 ```sh
 build/cpu/bin/edge0-infer serve --model "$EDGE0_145B"
@@ -231,7 +231,7 @@ Known interactions with the host build:
 
 ## Measure performance
 
-See [Benchmarking](benchmarking.md) for the native engine: what is measured, a quick one-off `bench`, the recommended standard measurement for macOS and Android, and reference figures. The speed of Edge0 145B and Edge0 120B is on their model page, `docs/models/edge0-145b.md` in the Edge0 repository.
+SealKV speed and quality figures are in [`docs/GATE34_REPORT.md`](../../docs/GATE34_REPORT.md) and [`docs/NEW_CHECKS_REPORT.md`](../../docs/NEW_CHECKS_REPORT.md).
 
 <a id="android-cpu"></a>
 ## Android
@@ -260,7 +260,7 @@ In chat, `/file <path>` outside `"""` blocks maps an existing local file to its 
 path before forwarding the line. Missing paths and text inside blocks stay unchanged.
 Text generation and tokenization run entirely on the device; Python is only host transport.
 
-To measure performance on the device, see [Benchmarking](benchmarking.md#android).
+SealKV measurements are in [`docs/NEW_CHECKS_REPORT.md`](../../docs/NEW_CHECKS_REPORT.md).
 
 For an OpenAI- and Anthropic-compatible server:
 
@@ -359,7 +359,7 @@ $env:EDGE0_145B = "C:\path\to\Edge0-145B-q3k"
 build\windows\bin\edge0-infer.exe serve --model $env:EDGE0_145B
 ```
 
-How `edge0-infer` finds the CUDA libraries is under CUDA libraries on Windows for [Edge0 145B](edge0-145b.md#cuda-libraries-on-windows) and [Edge0 120B](edge0-120b.md#cuda-libraries-on-windows).
+How `edge0-infer` finds the CUDA libraries is under CUDA libraries on Windows for [Edge0 145B](edge0-145b.md#cuda-libraries-on-windows).
 
 ### Vulkan
 
@@ -404,7 +404,7 @@ These paths were checked on one NVIDIA GPU with the MSVC build. They do not cove
   platform does not provide are reported as JSON `null` with a reason, never as zero.
 - **Measurement.** Windows Defender real-time scanning can read expert files on first
   access and disturb a cold measurement; check its status before measuring and report it
-  with the figures. See [Benchmarking](benchmarking.md).
+  with the figures.
 
 <a id="ios-metal"></a>
 ## iOS
@@ -455,5 +455,4 @@ Auto-Lock while running a suite. Only one session may use the device at a time.
 
 Opened on the phone without arguments, this App shows a minimal conversation UI
 that loads `Documents/assets/35b` with Metal. For a complete chat application that
-embeds the native API, see the [iOS example](../examples/ios/README.md); it uses its
-own data container, so its assets are pushed separately.
+embeds the native API is outside this SealKV tree.
