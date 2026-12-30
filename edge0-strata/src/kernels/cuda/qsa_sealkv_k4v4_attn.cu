@@ -1,12 +1,12 @@
 // Optimized fused QSA sparse attention over SealKV K4V4 pools.
-// sm_89 (RTX 4080, 76 SMs) and sm_120 (RTX 5080, 84 SMs):
+// sm_86 (RTX 30), sm_89 (RTX 40) and sm_120 (RTX 50):
 // - 8 KiB FP16 trellis LUT cooperatively loaded from global L2 into __shared__ memory
 // - 1 warp = 32 lanes x 8 dims; lane-transposed [8][32] smem layout (zero bank conflicts)
 // - 128 B trellis codes loaded as coalesced uint32_t + __shfl_up_sync sliding 12-bit window
 // - BF16 sink/window loaded via coalesced uint4; MeanRecord loaded via coalesced uint32_t
 // - 4 warps decode 4 tokens in parallel and share KV across all 12 Q-heads (GQA=12)
 // - True BMS factorization (qk_mean cached per block j, block_alpha flushed once per block)
-// - Split-KV fills the device SM count: up to 38 splits on RTX 4080, 42 on RTX 5080
+// - Split-KV fills the device SM count (RTX 5090: 170 SMs, up to 85 splits)
 #include "strata/kernels/kv_sealkv.hpp"
 
 #include <cuda_bf16.h>
@@ -35,13 +35,13 @@ constexpr int kThreads = kWarps * 32;  // 128
 constexpr int kTileT = 4;              // 1 token decoded per warp per iteration
 constexpr int kQPerWarp = 3;           // 4 warps * 3 = 12 Q-heads per KV-head
 constexpr int kGqaFast = 12;           // Edge0-145B/120B: 24 Q-heads / 2 KV-heads
-constexpr int kMaxSplits = 64;
+constexpr int kMaxSplits = 128;  // RTX 5090 uses up to 85 splits (170 SMs / 2)
 constexpr int kMaxDevs = 64;
 constexpr float kAttnScale = 0.0625f;  // rsqrtf(256.f), exact in IEEE 754 FP32
 
 // Exact shared memory footprint: 8192 + 1024 + 1024 + 4096 + 4096 = 18432 B (18.0 KiB).
-// Fits the 48 KiB static smem/block limit on sm_89 and sm_120. Ada sm_89 has 100 KiB
-// shared memory per SM (99 KiB per block), so 5 blocks/SM still fit.
+// Fits the 48 KiB static smem/block limit on sm_86, sm_89 and sm_120. Ampere and Ada
+// have 100 KiB shared memory per SM (99 KiB per block), so 5 blocks/SM still fit.
 struct __align__(16) SmemLayout {
     uint16_t lut[4096];                    // 8192 B
     float mu_k[kElPerLane][32];            // 1024 B (bank-conflict-free: [k][lane])
@@ -62,7 +62,8 @@ int current_dev_idx() {
 }
 
 // SM count is fixed for the process. Query it before CUDA graph capture so
-// num_splits stays a launch-time constant. RTX 4080 reports 76, RTX 5080 reports 84.
+// num_splits stays a launch-time constant. The count comes from the card:
+// RTX 3060 28, RTX 4080 76, RTX 4090 128, RTX 5080 84, RTX 5090 170.
 int g_sm_count[kMaxDevs] = {};
 
 int device_sm_count(int di) {
@@ -72,7 +73,7 @@ int device_sm_count(int di) {
     cudaDeviceProp prop{};
     int sm = 0;
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) sm = prop.multiProcessorCount;
-    if (sm <= 0) sm = 76;
+    if (sm <= 0) return 0;
     if (di >= 0 && di < kMaxDevs) g_sm_count[di] = sm;
     return sm;
 }
@@ -82,7 +83,8 @@ int device_sm_count(int di) {
 int sealkv_num_splits(int n_q, int n_head_kv, int sm) {
     if (n_q <= 0 || n_head_kv <= 0 || sm <= 0) return 1;
     const int total_kv_q = n_q * n_head_kv;
-    const int max_splits = sm / 2;
+    int max_splits = sm / 2;
+    if (max_splits > kMaxSplits) max_splits = kMaxSplits;
     if (max_splits < 2 || total_kv_q >= max_splits) return 1;
     int num_splits = (sm + total_kv_q - 1) / total_kv_q;
     if (num_splits > max_splits) num_splits = max_splits;
@@ -115,8 +117,8 @@ bool ensure_lut_dev(int di, bool capturing) {
 bool ensure_split_buf(int di, size_t need_bytes, bool capturing) {
     if (g_part_cap[di] >= need_bytes) return true;
     if (capturing) return false;  // caller cleanly falls back to num_splits = 1
-    // Cover all n_q <= 20 split launches (~1.43 MiB) without reallocating.
-    constexpr size_t kMinSplitBytes = (size_t) 60u * 24u * 260u * sizeof(float);
+    // Cover all n_q <= 20 split launches without reallocating. 128 splits covers RTX 5090.
+    constexpr size_t kMinSplitBytes = (size_t) kMaxSplits * 24u * 260u * sizeof(float);
     const size_t alloc_bytes = std::max(need_bytes, kMinSplitBytes);
     if (g_part_buf[di] != nullptr) {
         cudaFree(g_part_buf[di]);
@@ -857,7 +859,7 @@ void qsa_sealkv_k4v4_attn_batch(const float* q, const SealKVPool& pool, const in
 
     if (group_size == kGqaFast) {
         // Choose num_splits from launch-time constants (n_q, n_head_kv, cap, SM count) only:
-        // CUDA graph safe. RTX 4080: 76 SMs, max 38 splits. RTX 5080: 84 SMs, max 42 splits.
+        // CUDA graph safe. The split count follows the card's SM count.
         int num_splits = 1;
         if (cap >= 128) num_splits = sealkv_num_splits(n_q, (int) s.n_head_kv, device_sm_count(di));
 
@@ -947,8 +949,9 @@ bool qsa_sealkv_k4v4_prepare(const QsaShapes& s) {
     static bool logged_prepare = false;
     if (!logged_prepare) {
         logged_prepare = true;
+        const int logged_max_splits = (sm / 2 > kMaxSplits) ? kMaxSplits : (sm / 2);
         std::fprintf(stderr, "qsa_sealkv_k4v4_prepare: dev=%d sm=%d max_splits=%d alloc=%zu B need_max=%zu B\n",
-                     di, sm, sm / 2, g_part_cap[di], need);
+                     di, sm, logged_max_splits, g_part_cap[di], need);
     }
     return true;
 }

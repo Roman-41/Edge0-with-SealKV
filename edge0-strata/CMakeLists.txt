@@ -268,7 +268,7 @@ elseif(STRATA_ENABLE_CUDA)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
     message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build is for ${CMAKE_CUDA_ARCHITECTURES} only (sm_120 = RTX 50). For another "
                     "card pass it: -DCMAKE_CUDA_ARCHITECTURES=native (the GPUs in this PC), 75 (RTX 20), 86 (RTX 30), "
-                    "89 (RTX 40), or a list like \"86;120\".")
+                    "89 (RTX 40), or a list like \"86;89;120\". SealKV uses the same kernels on RTX 30, 40 and 50.")
   endif()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120

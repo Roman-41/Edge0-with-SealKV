@@ -1,4 +1,4 @@
-// Optimized deterministic stochastic rounding for GDN recurrent state (sm_89 / sm_120).
+// Optimized deterministic stochastic rounding for GDN recurrent state (sm_86 / sm_89 / sm_120).
 // Drop-in replacement for src/kernels/cuda/gdn_fp16sr.cu. conv_state stays fp32.
 //
 // Key fixes over the initial implementation:

@@ -32,10 +32,10 @@ Example decode flags used in the reports:
 
 The measurements were taken on an NVIDIA GeForce RTX 5080 with Edge0-145B-NVFP4. They are not a substitute for a run on another card.
 
-RTX 4080 (SM-89, 76 SMs) uses the same SealKV kernels. Split-KV reads the device SM count, so decode fills 76 SMs instead of the 84 SMs of the RTX 5080. Build that card with `-DCMAKE_CUDA_ARCHITECTURES=89`, then run:
+RTX 30-series (SM-86), RTX 40-series (SM-89) and RTX 50-series (SM-120) use the same SealKV kernels. Split-KV reads the device SM count, so decode fills that card: 28 SMs on an RTX 3060, 76 on an RTX 4080, 128 on an RTX 4090, 84 on an RTX 5080, 170 on an RTX 5090. Build the card with `-DCMAKE_CUDA_ARCHITECTURES=86`, `89` or `120`, then run:
 
 ```
-python edge0-strata/tools/run_sealkv_rtx4080_tests.py
+python edge0-strata/tools/run_sealkv_rtx_tests.py
 ```
 
-The script checks that the GPU is an RTX 4080, builds the SealKV tests for SM-89, and writes `sealkv_rtx4080_report.txt`.
+The script checks that the GPU is a GeForce RTX 30, 40 or 50 card, builds the SealKV tests for that architecture, and writes `sealkv_rtx_report.txt`. The RTX 4080 entry point remains `python edge0-strata/tools/run_sealkv_rtx4080_tests.py`.

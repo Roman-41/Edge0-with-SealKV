@@ -1,4 +1,4 @@
-// Optimized isolated trellis codec for SealKV K4V4 (sm_89 / sm_120).
+// Optimized isolated trellis codec for SealKV K4V4 (sm_86 / sm_89 / sm_120).
 // Drop-in replacement for src/kernels/cuda/kv_sealkv_codec.cu.
 // Donor: kacper-daftcode/trellis-kv CUDA Viterbi (L=12, K=4) and qwentin
 // little-endian 128 B symbol packing + prefix byte.

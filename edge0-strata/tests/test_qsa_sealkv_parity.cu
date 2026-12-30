@@ -302,7 +302,8 @@ static int expected_splits(int n_q) {
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.multiProcessorCount > 0)
         sm = prop.multiProcessorCount;
     const int total_kv_q = n_q * 2;
-    const int max_splits = sm / 2;
+    int max_splits = sm / 2;
+    if (max_splits > 128) max_splits = 128;
     if (max_splits < 2 || total_kv_q >= max_splits) return 1;
     int num_splits = (sm + total_kv_q - 1) / total_kv_q;
     if (num_splits > max_splits) num_splits = max_splits;
