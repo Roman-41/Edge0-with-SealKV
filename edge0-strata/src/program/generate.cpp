@@ -45,6 +45,9 @@
 #include "strata/core/vmm.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
+#include "strata/kernels/kv_sealkv.hpp"
+#include "strata/core/decode_profile.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -138,6 +141,9 @@
 #endif
 
 #include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include <cuda_profiler_api.h>
+#endif
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine {
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
@@ -680,6 +686,9 @@ struct Options {
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    int sealkv_sink = 128, sealkv_window = 256, sealkv_seal_dist = 128, sealkv_mean_bits = 8;
+    std::string sealkv_ablate;          ///< --sealkv-ablate k-int8|v-int8
+    std::string dstate = "fp32";
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
@@ -1032,6 +1041,10 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv sealkv_k4v4     SealKV K4V4: sink 128 + window 256 bf16, trellis mid (CUDA sm_80+)\n"
+                 "  --sealkv-sink 128    --sealkv-window 256  --sealkv-seal-dist 128  --sealkv-mean-bits 8|4\n"
+                 "  --sealkv-ablate k-int8|v-int8   diagnostic: keep one SealKV side and store the other as INT8\n"
+                 "  --dstate fp32|fp16sr GDN recurrent state storage (default fp32; conv window stays fp32)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -3146,6 +3159,12 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
+        else if (a == "--sealkv-sink") o.sealkv_sink = std::atoi(next("--sealkv-sink"));
+        else if (a == "--sealkv-window") o.sealkv_window = std::atoi(next("--sealkv-window"));
+        else if (a == "--sealkv-seal-dist") o.sealkv_seal_dist = std::atoi(next("--sealkv-seal-dist"));
+        else if (a == "--sealkv-mean-bits") o.sealkv_mean_bits = std::atoi(next("--sealkv-mean-bits"));
+        else if (a == "--sealkv-ablate") o.sealkv_ablate = next("--sealkv-ablate");
+        else if (a == "--dstate") o.dstate = next("--dstate");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -3874,12 +3893,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "sealkv_k4v4") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4 or sealkv_k4v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_sealkv(o.kv == "sealkv_k4v4");
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -3887,6 +3907,51 @@ int main(int argc, char** argv) {
     if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
         std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    if (strata::core::qsa_kv_sealkv() && strata::core::qsa_kv_hybrid()) {
+        std::fprintf(stderr, "strata generate: --kv sealkv_k4v4 and k8v4 cannot be enabled together\n");
+        return 2;
+    }
+    if (o.kv == "sealkv_k4v4") {
+        strata::kernels::SealKVParams sp;
+        sp.sink = o.sealkv_sink;
+        sp.window = o.sealkv_window;
+        sp.seal_dist = o.sealkv_seal_dist;
+        sp.mean_bits = o.sealkv_mean_bits;
+        sp.spec_max = o.spec > 0 ? o.spec : 0;
+        if (const char* bad = strata::kernels::sealkv_validate_params(sp)) {
+            std::fprintf(stderr, "strata generate: %s\n", bad);
+            return 2;
+        }
+        strata::core::qsa_set_sealkv_params(sp);
+        if (!o.sealkv_ablate.empty()) {
+            int mode = 0;
+            if (o.sealkv_ablate == "k-int8") mode = 1;
+            else if (o.sealkv_ablate == "v-int8") mode = 2;
+            else {
+                std::fprintf(stderr, "strata generate: --sealkv-ablate must be k-int8 or v-int8\n");
+                return 2;
+            }
+            strata::core::qsa_set_sealkv_ablate(mode);
+            std::fprintf(stderr, "strata generate: SealKV ablation %s\n", o.sealkv_ablate.c_str());
+        }
+        if (o.kv_resident > 0) {
+            std::fprintf(stderr, "strata generate: --kv sealkv_k4v4 keeps the whole KV in VRAM; --kv-resident is refused\n");
+            return 2;
+        }
+        if (o.kv_grow) {
+            std::fprintf(stderr, "strata generate: --kv-grow is off for --kv sealkv_k4v4 (contiguous SealKV buffers)\n");
+            o.kv_grow = false;
+        }
+        std::fprintf(stderr, "strata generate: --kv sealkv_k4v4 prefix/radix reuse disabled (P/B boundaries)\n");
+#if !defined(STRATA_GPU_CUDA) && !defined(__CUDACC__)
+        // Host-side generate still runs on CUDA builds; Metal/HIP refuse below if the kernels are absent.
+#endif
+    }
+    if (o.dstate != "fp32" && o.dstate != "fp16sr") {
+        std::fprintf(stderr, "strata generate: --dstate must be fp32 or fp16sr\n");
+        return 2;
+    }
+    strata::kernels::gdn_set_fp16sr(o.dstate == "fp16sr");
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;
@@ -3909,6 +3974,10 @@ int main(int argc, char** argv) {
     }
     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
+    if (o.spec < 1) {
+        std::fprintf(stderr, "strata generate: --spec 0 uses a 1-token verify window (no drafts)\n");
+        o.spec = 1;
+    }
     if (o.spec > (int) strata::kernels::kVerifyNarrowT) {
         std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec,
                      (int) strata::kernels::kVerifyNarrowT);
@@ -4223,6 +4292,8 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    if (const char* gs = std::getenv("STRATA_GDN_FP16SR_STATS"); gs != nullptr && gs[0] == '1')
+        strata::kernels::gdn_fp16sr_enable_stats();
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -4512,9 +4583,9 @@ int main(int argc, char** argv) {
     }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+        if (o.native_preset.empty() || o.spec < 1 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 1) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
@@ -5343,8 +5414,9 @@ int main(int argc, char** argv) {
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
-        return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                        (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);
+        const int64_t rec = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+        const int64_t conv = (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        return (size_t) s0.gdn_alloc * (size_t) strata::kernels::gdn_layer_state_bytes(rec, conv);
     };
     // #340: with the own prompt buffers chosen by the split's rule (not asked for with --no-prefill-borrow) the
     // boundary is searched as the borrowing configuration would (no reserve): the reserve then only makes the caches
@@ -10530,6 +10602,27 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        int64_t prev_reused = -1;
+        auto sealkv_kvstate = [&](int& committed, int& sealed, int& mismatch) {
+            committed = -1;
+            sealed = -1;
+            mismatch = 0;
+            if (!strata::core::qsa_kv_sealkv() || g.n_qsa_layers() <= 0 || ss.qsa_states == nullptr) return;
+            for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
+                strata::kernels::SealKVPool& pool = ss.qsa_states[ss.qsa_ord0 + j].sealkv;
+                if (pool.committed_len == nullptr || pool.sealed_end == nullptr) continue;
+                strata::kernels::sealkv_sync_host(pool, nullptr);
+                int32_t dev_c = 0, dev_s = 0;
+                cudaMemcpy(&dev_c, pool.committed_len, sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(&dev_s, pool.sealed_end, sizeof(int32_t), cudaMemcpyDeviceToHost);
+                if (dev_c != pool.host_committed || dev_s != pool.host_sealed) mismatch = 1;
+                if (dev_c >= pool.params.sink && dev_s > dev_c) mismatch = 1;
+                if (j == 0) {
+                    committed = pool.host_committed;
+                    sealed = pool.host_sealed;
+                }
+            }
+        };
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -13802,6 +13895,16 @@ int main(int argc, char** argv) {
                 }
             }
             stop_req.store(false);   // a STOP that arrived between requests is stale
+            if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+                int committed = -1, sealed = -1, mismatch = 0;
+                sealkv_kvstate(committed, sealed, mismatch);
+                std::fprintf(stderr,
+                             "strata serve kvstate: phase=service old_committed=%d reused=-1 new_prompt_len=0 "
+                             "sealed_end=%d device_vs_host_mismatch=%d hit_or_miss_conversation_cache=service "
+                             "abort_flag=%d host_committed=%d cmd=%.*s\n",
+                             committed, sealed, mismatch, stop_req.load() ? 1 : 0, committed,
+                             (int) std::min<size_t>(line.size(), 24), line.c_str());
+            }
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -14166,6 +14269,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            int old_committed = -1, old_sealed = -1, old_mismatch = 0;
+            sealkv_kvstate(old_committed, old_sealed, old_mismatch);
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
@@ -14887,6 +14992,22 @@ int main(int argc, char** argv) {
                                  (long long) resume, lent_slot >= 0 ? lent_slot : admit_slot,
                                  lent_slot >= 0 ? "" : " (moved back into the chain)");
             }
+            // Checkpoint restore now also puts the SealKV window and counters back. If a checkpoint
+            // predates that window image, counters alone are rewound and the log says so.
+            if (strata::core::qsa_kv_sealkv() && resume > 0 && ss.qsa_states != nullptr) {
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                    strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+                    if (!st.kv_sealkv || st.sealkv.committed_len == nullptr) continue;
+                    strata::kernels::sealkv_sync_host(st.sealkv, nullptr);
+                    if (st.sealkv.host_committed != (int) resume || st.sealkv.host_sealed > (int) resume) {
+                        std::fprintf(stderr,
+                                     "strata serve kvstate: rewind layer=%d committed %d -> %lld sealed %d window_missing=1\n",
+                                     st.sealkv.qsa_layer, st.sealkv.host_committed, (long long) resume,
+                                     st.sealkv.host_sealed);
+                        strata::kernels::sealkv_rewind(st.sealkv, (int) resume, nullptr);
+                    }
+                }
+            }
             // --prefill-pipe: going on from a periodic checkpoint taken inside a planned segment (whatever restored it:
             // a checkpoint of this session, of a slot or of a parked conversation), the rest of that segment is read
             // in its chunks.  STRATA_CKPT_REREAD reads [0, resume) again in the chunks the saving read had, which it
@@ -14934,6 +15055,21 @@ int main(int argc, char** argv) {
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+            {
+                int committed = -1, sealed = -1, mismatch = 0;
+                sealkv_kvstate(committed, sealed, mismatch);
+                const int reused_rollback = (prev_reused >= 0 && resume < prev_reused) ? 1 : 0;
+                std::fprintf(stderr,
+                             "strata serve kvstate: phase=resume old_committed=%d reused=%lld new_prompt_len=%lld "
+                             "sealed_end=%d device_vs_host_mismatch=%d hit_or_miss_conversation_cache=%s "
+                             "abort_flag=0 from_live=%d reused_rollback=%d host_committed=%d\n",
+                             old_committed, (long long) resume, (long long) n, sealed, mismatch | old_mismatch,
+                             resume > 0 ? "hit" : "miss", from_live ? 1 : 0, reused_rollback, committed);
+                if (reused_rollback)
+                    std::fprintf(stderr, "strata serve kvstate: reused rolled back from %lld to %lld\n",
+                                 (long long) prev_reused, (long long) resume);
+                prev_reused = resume;
+            }
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
             // A SHORT PART OF THE PROMPT - the new message of a chat that continues from a checkpoint, the assistant
@@ -16784,6 +16920,14 @@ int main(int argc, char** argv) {
                         if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
                         strata::core::progress_beat();
                         ++produced_n;
+                        if (produced_n % 256 == 0) {
+                            const double win_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+                            std::fprintf(stderr,
+                                         "strata serve window: produced=%lld tok_s=%.2f acceptance=%.3f accepted=%lld offered=%lld\n",
+                                         (long long) produced_n, win_ms > 0 ? 1000.0 * produced_n / win_ms : 0.0,
+                                         draft_offered > 0 ? (double) draft_accepted / (double) draft_offered : 0.0,
+                                         (long long) draft_accepted, (long long) draft_offered);
+                        }
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
@@ -17240,6 +17384,14 @@ int main(int argc, char** argv) {
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
+                    if (produced_n % 256 == 0) {
+                        const double win_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+                        std::fprintf(stderr,
+                                     "strata serve window: produced=%lld tok_s=%.2f acceptance=%.3f accepted=%lld offered=%lld\n",
+                                     (long long) produced_n, win_ms > 0 ? 1000.0 * produced_n / win_ms : 0.0,
+                                     draft_offered > 0 ? (double) draft_accepted / (double) draft_offered : 0.0,
+                                     (long long) draft_accepted, (long long) draft_offered);
+                    }
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
@@ -17662,6 +17814,18 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+            {
+                int committed = -1, sealed = -1, mismatch = 0;
+                sealkv_kvstate(committed, sealed, mismatch);
+                strata::kernels::sealkv_bms_log_drain();
+                std::fprintf(stderr,
+                             "strata serve kvstate: phase=done old_committed=%d reused=%lld new_prompt_len=%lld "
+                             "sealed_end=%d device_vs_host_mismatch=%d hit_or_miss_conversation_cache=%s "
+                             "abort_flag=%d host_committed=%d produced=%lld\n",
+                             old_committed, (long long) resume, (long long) n, sealed, mismatch,
+                             resume > 0 ? "hit" : "miss", (cancelled || finish == std::string("cancel") || stop_req.load()) ? 1 : 0,
+                             committed, (long long) produced_n);
+            }
             if (serve_adapt_drain_ms >= 1.0)
                 std::fprintf(stderr, "strata serve: the request first waited %.0f ms for the adaptive tier's round in flight\n",
                              serve_adapt_drain_ms);
@@ -18310,6 +18474,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (const char* tm = std::getenv("STRATA_SEALKV_TIMING"); tm != nullptr && tm[0] == '1')
+            strata::kernels::sealkv_timing_enable();
+        if (const char* dp = std::getenv("STRATA_DECODE_PROFILE"); dp != nullptr && dp[0] == '1')
+            strata::decode_profile::enable();
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -18719,6 +18887,14 @@ int main(int argc, char** argv) {
                              nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        // STRATA_NSYS_DECODE=1: nsys --capture-range=cudaProfilerApi records only the decode loop.
+        const bool nsys_decode = [] {
+            const char* v = std::getenv("STRATA_NSYS_DECODE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (nsys_decode) cudaProfilerStart();
+#endif
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
         retry_round:
@@ -18814,7 +18990,11 @@ int main(int argc, char** argv) {
             if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
             else if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            const double run_host_t0 = strata::decode_profile::enabled() ? strata::decode_profile::now_ms() : 0.0;
+            const bool ran = ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            if (strata::decode_profile::enabled())
+                strata::decode_profile::add_run(strata::decode_profile::now_ms() - run_host_t0);
+            if (!ran) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
@@ -18851,6 +19031,32 @@ int main(int argc, char** argv) {
                     outv[(size_t) i] = (int32_t) follow[k0 + (size_t) i];
                 }
             }
+            if (const char* dl = std::getenv("STRATA_DUMP_DECODE_LOGITS")) {
+                static std::FILE* dump_dec = nullptr;
+                static bool dump_dec_tried = false;
+                if (!dump_dec_tried) {
+                    dump_dec_tried = true;
+                    dump_dec = std::fopen(dl, "wb");
+                    if (dump_dec == nullptr)
+                        std::fprintf(stderr, "strata generate: STRATA_DUMP_DECODE_LOGITS: cannot write %s\n", dl);
+                    else {
+                        const int32_t hdr[2] = {(int32_t) ver.vocab(), 0};
+                        std::fwrite(hdr, sizeof(int32_t), 2, dump_dec);
+                    }
+                }
+                if (dump_dec != nullptr) {
+                    std::vector<float> row((size_t) ver.vocab());
+                    for (int i = 0; i < T; ++i) {
+                        if (!ver.copy_logits(i, row.data()) ||
+                            std::fwrite(row.data(), sizeof(float), row.size(), dump_dec) != row.size()) {
+                            std::fprintf(stderr, "strata generate: STRATA_DUMP_DECODE_LOGITS write failed\n");
+                            break;
+                        }
+                    }
+                    std::fflush(dump_dec);
+                }
+            }
+            if (strata::kernels::sealkv_timing_enabled()) strata::kernels::sealkv_timing_collect();
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
@@ -18931,6 +19137,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (nsys_decode) {
+            cudaDeviceSynchronize();
+            cudaProfilerStop();
+        }
+#endif
         // the last commit (set_commit_async) before anything reads the session again
         if (!ver.wait_commit(err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -19229,6 +19441,9 @@ int main(int argc, char** argv) {
     }
 
     if (dump != nullptr) std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
+    if (strata::kernels::sealkv_timing_enabled()) strata::kernels::sealkv_timing_report();
+    strata::kernels::gdn_fp16sr_report_stats();
+    strata::decode_profile::report();
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);

@@ -519,6 +519,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_sealkv_codec.cu
+                          src/kernels/cuda/kv_sealkv.cu
+                          src/kernels/cuda/qsa_sealkv_k4v4_attn.cu
+                          src/kernels/cuda/sealkv_ablate.cu
+                          src/kernels/cuda/gdn_fp16sr.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -1654,6 +1659,30 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  add_executable(test_sealkv_codec tests/test_sealkv_codec.cu)
+  target_include_directories(test_sealkv_codec PRIVATE ${_strata_gpu_include_directories} ${CMAKE_SOURCE_DIR}/src/kernels/cuda)
+  target_link_libraries(test_sealkv_codec PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME test_sealkv_codec COMMAND test_sealkv_codec)
+  add_executable(test_qsa_sealkv_parity tests/test_qsa_sealkv_parity.cu)
+  target_include_directories(test_qsa_sealkv_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(test_qsa_sealkv_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME test_qsa_sealkv_parity COMMAND test_qsa_sealkv_parity)
+  add_executable(test_sealkv_snapshot tests/test_sealkv_snapshot.cu)
+  target_include_directories(test_sealkv_snapshot PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(test_sealkv_snapshot PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME test_sealkv_snapshot COMMAND test_sealkv_snapshot)
+  add_executable(test_sealkv_codec_stats tests/test_sealkv_codec_stats.cu)
+  target_include_directories(test_sealkv_codec_stats PRIVATE ${_strata_gpu_include_directories} ${CMAKE_SOURCE_DIR}/src/kernels/cuda)
+  target_link_libraries(test_sealkv_codec_stats PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME test_sealkv_codec_stats COMMAND test_sealkv_codec_stats)
+  add_executable(test_qsa_index_fp32 tests/test_qsa_index_fp32.cu)
+  target_include_directories(test_qsa_index_fp32 PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(test_qsa_index_fp32 PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME test_qsa_index_fp32 COMMAND test_qsa_index_fp32)
+  add_executable(test_gdn_fp16sr tests/test_gdn_fp16sr.cu)
+  target_include_directories(test_gdn_fp16sr PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(test_gdn_fp16sr PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME test_gdn_fp16sr COMMAND test_gdn_fp16sr)
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)

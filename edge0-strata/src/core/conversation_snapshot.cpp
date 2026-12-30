@@ -1,5 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_sealkv.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include <cuda_runtime.h>
@@ -33,6 +34,20 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
+    if (st.kv_sealkv) {
+        const auto s = strata::kernels::qsa_real_shapes();
+        const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+        size_t pooled_bytes = 0;
+        if (!conversation_detail::product(pooled_bytes, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+            error = "conversation snapshot: SealKV indexer byte count overflow";
+            return false;
+        }
+        // cells=0 disables the paged keep-prefix arithmetic: the SealKV arena is one contiguous blob.
+        // committed_len and sealed_end sit inside that blob and are also named as the two 4-byte parts.
+        l = {4, 0, pooled, 4, (size_t) strata::kernels::sealkv_pool_bytes((int) st.max_cells, st.sealkv.params),
+             4, pooled_bytes, 0, 4};
+        return true;
+    }
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
@@ -78,6 +93,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 }
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+    if (st.kv_sealkv)
+        return {st.sealkv.sink_k, nullptr, st.sealkv.committed_len, st.sealkv.sealed_end, st.idx_pooled};
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
@@ -91,6 +108,13 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+    if (st.kv_sealkv) {
+        if (!st.sealkv.sink_k || !st.sealkv.win_k || !st.sealkv.mid_k_codes) {
+            error = "conversation snapshot: SealKV pool is missing";
+            return false;
+        }
+        return true;
+    }
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -419,6 +443,17 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
     return false;
 }
+
+// Snapshot copies rewrite committed_len/sealed_end on the device and leave host_* untouched.
+// seal_ready and append_span read those host mirrors, so reload them after the copy lands.
+bool refresh_sealkv_host(const QsaState& st, std::string& error) {
+    if (!st.kv_sealkv) return true;
+    strata::kernels::sealkv_sync_host(st.sealkv, nullptr);
+    const auto status = cudaGetLastError();
+    if (status == cudaSuccess) return true;
+    error = std::string("conversation snapshot SealKV host sync: ") + cudaGetErrorString(status);
+    return false;
+}
 } // namespace
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
@@ -449,7 +484,14 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
-    return refresh_residency(to, g, upto, error);
+    if (!refresh_residency(to, g, upto, error)) return false;
+    // Queued copies are not visible yet. Mark the mirrors stale so the next seal
+    // reloads them after the caller synchronizes the device.
+    if (queued) {
+        if (to.kv_sealkv) strata::kernels::sealkv_invalidate_host(to.sealkv);
+        return true;
+    }
+    return refresh_sealkv_host(to, error);
 }
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -466,13 +508,15 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        return refresh_residency(st, g, upto, error);
+        if (!refresh_residency(st, g, upto, error)) return false;
+        return refresh_sealkv_host(st, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    return refresh_residency(st, g, upto, error);
+    if (!refresh_residency(st, g, upto, error)) return false;
+    return refresh_sealkv_host(st, error);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -497,13 +541,15 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        return refresh_residency(st, g, upto, error);
+        if (!refresh_residency(st, g, upto, error)) return false;
+        return refresh_sealkv_host(st, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    return refresh_residency(st, g, upto, error);
+    if (!refresh_residency(st, g, upto, error)) return false;
+    return refresh_sealkv_host(st, error);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,

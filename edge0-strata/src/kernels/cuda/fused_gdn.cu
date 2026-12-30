@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
@@ -161,8 +162,20 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta,
+    float* work = state;
+    const int64_t nS = (int64_t) S * h_v * S;
+    if (gdn_fp16sr()) {
+        work = gdn_fp16sr_scratch(nS);
+        if (!work) {
+            std::fprintf(stderr, "fused_gdn_step_norm: fp16sr scratch unavailable\n");
+            std::exit(1);
+        }
+        gdn_state_load_fp16sr(work, state, nS, stream);
+    }
+    gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(work, q, k, v, gate, beta,
                                                                                          z, gamma, eps, y, h_k, h_v);
+    if (gdn_fp16sr())
+        gdn_state_store_fp16sr(state, work, nS, gdn_fp16sr_layer(), gdn_fp16sr_pos(), stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_step_norm: %s\n", cudaGetErrorString(e));

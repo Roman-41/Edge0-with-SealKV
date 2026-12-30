@@ -24,6 +24,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -101,7 +102,7 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     if (!stream || shape.S != S || shape.h_k <= 0 || shape.h_v <= 0 ||
         shape.h_v > 65535 || shape.h_v % shape.h_k != 0)
         throw std::invalid_argument("native GDN requires a stream, S=128 and positive divisible head counts <=65535");
-    const size_t state_bytes = size_t(S) * S * size_t(shape.h_v) * sizeof(float);
+    const size_t state_bytes = size_t(S) * S * size_t(shape.h_v) * (gdn_fp16sr() ? sizeof(uint16_t) : sizeof(float));
     const size_t qk_bytes = size_t(S) * size_t(shape.h_k) * sizeof(float);
     const size_t output_bytes = size_t(S) * size_t(shape.h_v) * sizeof(float);
     const size_t head_bytes = size_t(shape.h_v) * sizeof(float);
@@ -116,8 +117,17 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
+    const int64_t nS = (int64_t) S * S * shape.h_v;
+    float* work = state;
+    if (gdn_fp16sr()) {
+        work = gdn_fp16sr_scratch(nS);
+        if (!work) throw std::runtime_error("native GDN fp16sr scratch unavailable");
+        gdn_state_load_fp16sr(work, state, nS, stream);
+    }
     step<<<dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(
-        state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        work, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    if (gdn_fp16sr())
+        gdn_state_store_fp16sr(state, work, nS, gdn_fp16sr_layer(), gdn_fp16sr_pos(), stream);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

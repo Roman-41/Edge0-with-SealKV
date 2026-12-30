@@ -36,6 +36,7 @@ inline strata::kernels::QsaShapes qsa_shapes(const ModelGeometry& g) {
     s.idx_dim = g.idx_key_dim;
     s.idx_block = g.idx_block;
     s.idx_top_k = g.idx_top_k;
+    s.idx_is_fp32 = true;  // SealKV leaves indexer pooled keys in FP32
     return s;
 }
 

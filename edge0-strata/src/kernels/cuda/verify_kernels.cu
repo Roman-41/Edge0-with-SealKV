@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
@@ -1101,7 +1102,7 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         const char* dbg = std::getenv("STRATA_DBG_GDN");
         return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
-    if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyMaxT || n_keep == nullptr ||
+    if (gdn_fp16sr() || per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyMaxT || n_keep == nullptr ||
         h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
@@ -1138,6 +1139,16 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream) {
+    if (gdn_fp16sr()) {
+        for (int i = 0; i < groups.n; ++i) {
+            const int f = groups.first[i];
+            gdn_step_norm_multi(groups.state[i], h + (size_t) f * conv_channels, conv_channels,
+                                gate + (size_t) f * h_v, beta + (size_t) f * h_v,
+                                z + (size_t) f * S * h_v, gamma, eps, y + (size_t) f * S * h_v, h_k, h_v,
+                                groups.ntok[i], commit ? groups.keep[i] : nullptr, stream, 0, nullptr);
+        }
+        return;
+    }
     if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
@@ -1162,6 +1173,23 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
+    thread_local bool in_fp16sr = false;
+    if (gdn_fp16sr() && !in_fp16sr) {
+        const int64_t nS = (int64_t) S * h_v * S;
+        float* work = gdn_fp16sr_scratch(nS);
+        if (!work) {
+            std::fprintf(stderr, "gdn_step_norm_multi: fp16sr scratch unavailable\n");
+            std::exit(1);
+        }
+        gdn_state_load_fp16sr(work, state, nS, stream);
+        in_fp16sr = true;
+        gdn_step_norm_multi(work, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, stream,
+                            t_out_begin, xq_out);
+        in_fp16sr = false;
+        if (n_keep)
+            gdn_state_store_fp16sr(state, work, nS, gdn_fp16sr_layer(), gdn_fp16sr_pos(), stream);
+        return;
+    }
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT) {

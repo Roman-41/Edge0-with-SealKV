@@ -5,6 +5,8 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_sealkv.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -35,9 +37,15 @@ uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 /// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
 /// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
 /// its own - they cannot share, because the recurrence is the whole point.
-uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+uint64_t gdn_state_elems_recurrent(const ModelGeometry& g) {
+    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+}
+uint64_t gdn_state_bytes(const ModelGeometry& g) {
+    const uint64_t conv = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    return strata::kernels::gdn_layer_state_bytes((int64_t) gdn_state_elems_recurrent(g), (int64_t) conv);
+}
+float* gdn_state_slice(float* base, int64_t index, const ModelGeometry& g) {
+    return strata::kernels::gdn_layer_state_at(base, index, gdn_state_bytes(g));
 }
 
 }  // namespace
@@ -58,7 +66,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    n += (uint64_t) gdn_n * gdn_state_bytes(g);
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -93,7 +101,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_bytes(g));
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -162,7 +170,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_bytes(g), cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -182,8 +190,8 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    s.gdn.state = gdn_state_slice(s.gdn_state, gdn_index - s.gdn_ord0, g);
+    s.gdn.conv_state = strata::kernels::gdn_conv_state_at(s.gdn.state, (int64_t) gdn_state_elems_recurrent(g));
 }
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
@@ -200,6 +208,14 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
     if (gr.captured) return true;
+    if (!strata::kernels::qsa_attend_prepare(qsa_shapes(g))) {
+        err = "session_capture: qsa_attend split scratch warmup failed";
+        return false;
+    }
+    if (!strata::kernels::qsa_sealkv_k4v4_prepare(qsa_shapes(g))) {
+        err = "session_capture: SealKV split scratch warmup failed";
+        return false;
+    }
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
@@ -810,8 +826,8 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
-            s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            s.gdn.state = gdn_state_slice(s.gdn_state, gdn_index, g);
+            s.gdn.conv_state = strata::kernels::gdn_conv_state_at(s.gdn.state, (int64_t) gdn_state_elems_recurrent(g));
             ++gdn_index;
         }
 
@@ -851,6 +867,14 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                            const TokenHits* hits) {
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
     if (tg.captured) return true;
+    if (!strata::kernels::qsa_attend_prepare(qsa_shapes(g))) {
+        err = "session_capture_token: qsa_attend split scratch warmup failed";
+        return false;
+    }
+    if (!strata::kernels::qsa_sealkv_k4v4_prepare(qsa_shapes(g))) {
+        err = "session_capture_token: SealKV split scratch warmup failed";
+        return false;
+    }
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
         err = "session_capture_token: the doorbell has no flag";
         return false;

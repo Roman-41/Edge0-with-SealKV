@@ -3,6 +3,7 @@
 // See include/strata/kernels/gdn.hpp for the state layout (S, h_v, S) and for why the recurrence needs no
 // barrier at all: every line of it touches only one (j, h) column, so one thread owns a column end to end.
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 
 #include <cuda_runtime.h>
 
@@ -153,6 +154,16 @@ __global__ void gdn_out_norm_kernel(const float* __restrict__ o, const float* __
 void gdn_step(float* state, const float* q, const float* k, const float* v, const float* gate,
               const float* beta, float* o, const GdnShapes& s, void* stream) {
     if (s.S <= 0 || s.h_k <= 0 || s.h_v <= 0) return;
+    const int64_t nS = s.S * s.h_v * s.S;
+    float* work = state;
+    if (gdn_fp16sr()) {
+        work = gdn_fp16sr_scratch(nS);
+        if (!work) {
+            std::fprintf(stderr, "gdn_step: fp16sr scratch unavailable\n");
+            std::exit(1);
+        }
+        gdn_state_load_fp16sr(work, state, nS, stream);
+    }
     if (s.S > 128) {
         std::fprintf(stderr, "gdn_step: S = %lld exceeds the staged 128 (`ks`/`qs` are [8][128])\n",
                      (long long) s.S);
@@ -160,8 +171,10 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
     }
     const dim3 grid((unsigned) ((s.S + JTHREADS - 1) / JTHREADS),
                     (unsigned) ((s.h_v + MAX_H - 1) / MAX_H));
-    gdn_step_kernel<<<grid, JTHREADS, 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta, o, (int) s.S,
+    gdn_step_kernel<<<grid, JTHREADS, 0, (cudaStream_t) stream>>>(work, q, k, v, gate, beta, o, (int) s.S,
                                                                   (int) s.h_k, (int) s.h_v);
+    if (gdn_fp16sr())
+        gdn_state_store_fp16sr(state, work, nS, gdn_fp16sr_layer(), gdn_fp16sr_pos(), stream);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {

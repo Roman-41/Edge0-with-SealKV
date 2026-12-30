@@ -33,6 +33,8 @@
 
 <p align="center"><a href="https://edge0.ai/">Edge0 website</a></p>
 
+<p align="center">This fork adds SealKV trellis KV quantization to <code>edge0-strata</code>. See <a href="SEALKV.md">SEALKV.md</a> and the reports under <a href="docs/SEALKV_IMPL.md">docs/</a>.</p>
+
 <br>
 
 ## News

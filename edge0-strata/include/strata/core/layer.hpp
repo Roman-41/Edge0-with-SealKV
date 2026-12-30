@@ -36,6 +36,7 @@
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_sealkv.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
@@ -100,7 +101,7 @@ void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* s
 /// missing - which is a wiring mistake here rather than a shape problem, because `check_layer` already
 /// asserted the shapes at load time.
 bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
-               const float* mixed, float* out, void* stream, std::string& err);
+               const float* mixed, float* out, void* stream, std::string& err, int64_t pos = 0);
 
 // ================================ the MoE block ================================
 
@@ -223,6 +224,9 @@ struct QsaState {
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
+    /// SealKV K4V4 (`--kv sealkv_k4v4`): sink/window bf16 + trellis mid. Indexer pools stay untouched.
+    bool kv_sealkv = false;
+    mutable strata::kernels::SealKVPool sealkv;
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
     /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
     bool kv_rot = false;
@@ -318,6 +322,12 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
+void qsa_set_kv_sealkv(bool enabled);
+bool qsa_kv_sealkv();
+void qsa_set_sealkv_params(const strata::kernels::SealKVParams& p);
+strata::kernels::SealKVParams qsa_sealkv_params();
+void qsa_set_sealkv_ablate(int mode);
+int qsa_sealkv_ablate();
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)

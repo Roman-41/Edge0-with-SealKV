@@ -103,6 +103,8 @@ struct QsaShapes {
     int64_t idx_block = 0;  ///< r = 4: the indexer pools one key per 4 cells
     int64_t idx_top_k = 0;  ///< 2048 cells of selection budget
     int64_t page_size = 0;  ///< KV page granule in CELLS; 1 is a legal unpaged configuration
+    // Indexer pooled-key storage. Not the main KV cache: SealKV quantizes K/V, and these rows stay FP32.
+    bool idx_is_fp32 = true;
 };
 
 /// The real artifact's geometry, so no caller transcribes it by hand.
@@ -110,6 +112,7 @@ inline QsaShapes qsa_real_shapes() {
     QsaShapes s;
     s.n_head = 24; s.n_head_kv = 2; s.head_dim = 256; s.n_rot = 64;
     s.idx_n_head = 4; s.idx_dim = 128; s.idx_block = 4; s.idx_top_k = 2048;
+    s.idx_is_fp32 = true;
     // one page = one indexer block (4 cells): the granule KV streaming keeps resident (kv_stream.hpp). The readers
     // resolve a row per cell anyway, so the page size costs them nothing (measured: identical output and speed).
     s.page_size = 4;
@@ -357,6 +360,9 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
 void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* v_scratch,
                      const int32_t* step, int64_t max_ids, const QsaShapes& s, float* attn, float* weights,
                      void* stream);
+/// Allocate the split-KV scratch for this device before a CUDA graph capture. For n_head = 24 and
+/// num_splits = 42 the buffer is 1 040 256 B. A capture that finds no buffer falls back to num_splits = 1.
+bool qsa_attend_prepare(const QsaShapes& s);
 
 struct KvHostPools;   // kv_stream.hpp
 

@@ -1,4 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
+#include "strata/kernels/kv_sealkv.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include <chrono>
@@ -123,8 +125,8 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     size_t recurrence = 0, convolution = 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
-        !add(recurrence, convolution) ||
-        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
+        !product(z.gdn, {(uint64_t) g.n_gdn_layers(),
+                         strata::kernels::gdn_layer_state_bytes((int64_t) recurrence, (int64_t) convolution)}) ||
         !product(z.ple, {strata::kernels::NG_HIST, strata::kernels::NG_HC_DIM, sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (strata::kernels::qsa_real_shapes().idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
@@ -318,6 +320,60 @@ void conversation_checkpoint_join(const void* only) {
 }
 
 namespace {
+size_t sealkv_window_bytes(const QsaState& st) {
+    if (!st.kv_sealkv || st.sealkv.win_k == nullptr) return 0;
+    const size_t one = (size_t) st.sealkv.params.window * 2 * 256 * sizeof(uint16_t);
+    return one * 2 + 8;
+}
+
+bool save_sealkv_window(ConversationCheckpoint& c, const SessionState& ss, std::string& error) {
+    size_t total = 0;
+    for (size_t j = 0; j < owned_qsa(ss); ++j) total += sealkv_window_bytes(owned(ss, j));
+    c.sealkv_window.resize(total);
+    size_t at = 0;
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        const QsaState& st = owned(ss, j);
+        const size_t n = sealkv_window_bytes(st);
+        if (n == 0) continue;
+        const size_t one = (n - 8) / 2;
+        if (!copy(c.sealkv_window.data() + at, st.sealkv.win_k, one, error) ||
+            !copy(c.sealkv_window.data() + at + one, st.sealkv.win_v, one, error))
+            return false;
+        strata::kernels::sealkv_sync_host(const_cast<strata::kernels::SealKVPool&>(st.sealkv), nullptr);
+        std::memcpy(c.sealkv_window.data() + at + one * 2, &st.sealkv.host_committed, 4);
+        std::memcpy(c.sealkv_window.data() + at + one * 2 + 4, &st.sealkv.host_sealed, 4);
+        at += n;
+    }
+    return true;
+}
+
+bool restore_sealkv_window(const ConversationCheckpoint& c, SessionState& ss, std::string& error) {
+    if (c.sealkv_window.empty()) return true;
+    size_t at = 0;
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        QsaState& st = ss.qsa_states[(size_t) ss.qsa_ord0 + j];
+        const size_t n = sealkv_window_bytes(st);
+        if (n == 0) continue;
+        if (at + n > c.sealkv_window.size()) return fail(error, "SealKV checkpoint window is truncated");
+        const size_t one = (n - 8) / 2;
+        int32_t committed = 0, sealed = 0;
+        std::memcpy(&committed, c.sealkv_window.data() + at + one * 2, 4);
+        std::memcpy(&sealed, c.sealkv_window.data() + at + one * 2 + 4, 4);
+        if (!copy(st.sealkv.win_k, c.sealkv_window.data() + at, one, error) ||
+            !copy(st.sealkv.win_v, c.sealkv_window.data() + at + one, one, error))
+            return false;
+        strata::kernels::sealkv_rewind(st.sealkv, committed, nullptr);
+        // sealkv_rewind recomputes sealed_end from committed. The saved sealed_end is the exact checkpoint value.
+        if (sealed != st.sealkv.host_sealed) {
+            st.sealkv.host_sealed = sealed;
+            if (cudaMemcpy(st.sealkv.sealed_end, &sealed, 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail(error, "SealKV checkpoint sealed_end restore failed");
+        }
+        at += n;
+    }
+    return true;
+}
+
 // conversation_checkpoint_save; `staged` (STRATA_CKPT_ASYNC): the GDN bytes land in `c.gdn` on the background thread
 // after this returns (conversation_checkpoint_join waits for them)
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
@@ -405,15 +461,26 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
         if (ckpt_gather_on()) {
             const int r = ckpt_gather_small(c, ss, z, layers, error);
-            if (r != 0) return r > 0;
+            if (r < 0) return false;
+            if (r == 0) {
+                if (!copy(c.ple.data(), ss.ple_hist, c.ple.size(), error)) return false;
+                for (size_t j = 0; j < layers; ++j) {
+                    const auto& st = owned(ss, j);
+                    if (!copy(c.tails.data() + j * z.tail, st.idx_tail, z.tail, error) ||
+                        !copy(c.dead.data() + j * z.dead, st.idx_dead, z.dead, error) ||
+                        !copy(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
+                }
+            }
+        } else {
+            if (!copy(c.ple.data(), ss.ple_hist, c.ple.size(), error)) return false;
+            for (size_t j = 0; j < layers; ++j) {
+                const auto& st = owned(ss, j);
+                if (!copy(c.tails.data() + j * z.tail, st.idx_tail, z.tail, error) ||
+                    !copy(c.dead.data() + j * z.dead, st.idx_dead, z.dead, error) ||
+                    !copy(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
+            }
         }
-        if (!copy(c.ple.data(), ss.ple_hist, c.ple.size(), error)) return false;
-        for (size_t j = 0; j < layers; ++j) {
-            const auto& st = owned(ss, j);
-            if (!copy(c.tails.data() + j * z.tail, st.idx_tail, z.tail, error) ||
-                !copy(c.dead.data() + j * z.dead, st.idx_dead, z.dead, error) ||
-                !copy(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
-        }
+        if (!save_sealkv_window(c, ss, error)) return false;
         return true;
     }();
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
@@ -461,6 +528,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
         }
     }
+    if (!restore_sealkv_window(c, ss, error)) return false;
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
@@ -490,6 +558,14 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+        }
+        if (a.kv_sealkv && a.sealkv.win_k && b.sealkv.win_k) {
+            const size_t one = (size_t) a.sealkv.params.window * 2 * 256 * sizeof(uint16_t);
+            if (!acopy(b.sealkv.win_k, a.sealkv.win_k, one) || !acopy(b.sealkv.win_v, a.sealkv.win_v, one) ||
+                !acopy(b.sealkv.committed_len, a.sealkv.committed_len, 4) ||
+                !acopy(b.sealkv.sealed_end, a.sealkv.sealed_end, 4))
+                return false;
+            strata::kernels::sealkv_invalidate_host(b.sealkv);
         }
     }
     const size_t tokens = ids.size();

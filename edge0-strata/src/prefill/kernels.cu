@@ -5,6 +5,7 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 #include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
@@ -3070,10 +3071,25 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     }
     check("gdn_recurrence");
 }
+static int gdn_fp16sr_store_pos(int64_t T) {
+    const int pos0 = strata::kernels::gdn_fp16sr_pos();
+    return T > 1 ? pos0 + (int) T - 1 : pos0;
+}
 void gdn_recurrence_variant(int variant, float* state, const float* h, const float* gate, const float* beta,
                             const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                             void* stream, int64_t ld16) {
-    gdn_recurrence_impl(variant, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, /*with_out=*/true);
+    // Prefill keeps the layer state in the FP32 scratch for the whole chunk and rounds once at the
+    // chunk boundary. Decode (T == 1) still loads and stores every token.
+    float* work = state;
+    const int64_t nS = (int64_t) S * HV * S;
+    if (strata::kernels::gdn_fp16sr()) {
+        work = strata::kernels::gdn_fp16sr_scratch(nS);
+        strata::kernels::gdn_state_load_fp16sr(work, state, nS, stream);
+    }
+    gdn_recurrence_impl(variant, work, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, /*with_out=*/true);
+    if (strata::kernels::gdn_fp16sr())
+        strata::kernels::gdn_state_store_fp16sr(state, work, nS, strata::kernels::gdn_fp16sr_layer(),
+                                                gdn_fp16sr_store_pos(T), stream);
 }
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
@@ -3082,7 +3098,16 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
     static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
+    float* work = state;
+    const int64_t nS = (int64_t) S * HV * S;
+    if (strata::kernels::gdn_fp16sr()) {
+        work = strata::kernels::gdn_fp16sr_scratch(nS);
+        strata::kernels::gdn_state_load_fp16sr(work, state, nS, stream);
+    }
+    gdn_recurrence_impl(head && !serial ? 1 : 0, work, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
+    if (strata::kernels::gdn_fp16sr())
+        strata::kernels::gdn_state_store_fp16sr(state, work, nS, strata::kernels::gdn_fp16sr_layer(),
+                                                gdn_fp16sr_store_pos(T), stream);
 }
 /// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
 /// and the gated residual write - have no consumer when only the state advances).  `y` is still the scratch the
@@ -3091,6 +3116,9 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
 #if defined(__HIPCC__)
+    // fp16sr keeps conv history in FP32 and the recurrent state in __half. The fused path writes FP32 state,
+    // so decline it and let the caller run conv plus the fp16sr recurrence.
+    if (strata::kernels::gdn_fp16sr()) return false;
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16);
 #else
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
@@ -3102,8 +3130,17 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
                                int64_t T, void* stream) {
     static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
+    float* work = state;
+    const int64_t nS = (int64_t) S * HV * S;
+    if (strata::kernels::gdn_fp16sr()) {
+        work = strata::kernels::gdn_fp16sr_scratch(nS);
+        strata::kernels::gdn_state_load_fp16sr(work, state, nS, stream);
+    }
+    gdn_recurrence_impl(head && !serial ? 1 : 0, work, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
+    if (strata::kernels::gdn_fp16sr())
+        strata::kernels::gdn_state_store_fp16sr(state, work, nS, strata::kernels::gdn_fp16sr_layer(),
+                                                gdn_fp16sr_store_pos(T), stream);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (n_expert == 512)

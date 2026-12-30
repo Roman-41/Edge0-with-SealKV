@@ -5,6 +5,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/decode_profile.hpp"
 #include "strata/core/latent_share.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -44,6 +45,8 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_sealkv.hpp"
+#include "strata/kernels/gdn_fp16sr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -970,8 +973,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     return strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
                                              err);
 #endif
-    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT) {   // (the CPU experts take a wider window as jobs of at most cpu::MAXT tokens)
-        err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";
+    if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) {   // T=1 is the no-draft decode window
+        err = "verify: the window must hold 1.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
     if (hits.d_res == nullptr || hits.cache_base == nullptr || hits.blob <= 0) {
@@ -1506,8 +1509,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const int64_t gdn_state_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_layer_bytes = strata::kernels::gdn_layer_state_bytes(
+        gdn_state_elems, (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1));
+    const uint64_t gdn_floats = gdn_layer_bytes / 4;  // commit stride is in float units only on the fp32 path
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
@@ -1814,8 +1819,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
                 const int64_t gi = gdn_idx[(size_t) l];
-                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* state = strata::kernels::gdn_layer_state_at(ss.gdn_state, gi - ss.gdn_ord0, gdn_layer_bytes);
+                float* conv = strata::kernels::gdn_conv_state_at(state, gdn_state_elems);
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
@@ -1862,8 +1867,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                          (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        const float* cx = strata::kernels::gdn_conv_state_at(strata::kernels::gdn_layer_state_at(sx.gdn_state, gi - sx.gdn_ord0, gdn_layer_bytes), gdn_state_elems);
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0,
                                           keep_rows);
@@ -1899,6 +1903,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 }
+                strata::kernels::gdn_fp16sr_bind((int) l, (int) last_pos0_);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 static const bool gdn_groups_on = [] {   // STRATA_BATCH_GDN_GROUPS=1, all slots in one launch
                     const char* v = std::getenv("STRATA_BATCH_GDN_GROUPS");
@@ -1910,7 +1915,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        gg.state[gg.n] = strata::kernels::gdn_layer_state_at(sx.gdn_state, gi - sx.gdn_ord0, gdn_layer_bytes);
                         gg.first[gg.n] = first;
                         gg.ntok[gg.n] = t - first;
                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
@@ -1924,7 +1929,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        float* stx = strata::kernels::gdn_layer_state_at(sx.gdn_state, gi - sx.gdn_ord0, gdn_layer_bytes);
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
@@ -1941,6 +1946,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
             } else {
                 // ======================= QSA =======================
+                const double qsa_host_t0 = strata::decode_profile::enabled() ? strata::decode_profile::now_ms() : 0.0;
                 const int64_t qi = qsa_idx[(size_t) l];
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
@@ -2057,7 +2063,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             norm_rope_s(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
                         }
                 };
+                bool idx_fp32_ok = true;
                 auto idx_select = [&](cudaStream_t ns) {
+                    if (!s.idx_is_fp32 || s.idx_dim != 128 || st.idx_pooled == nullptr ||
+                        (st.kv_sealkv && ((const void*) st.idx_pooled == (const void*) st.sealkv.mid_k_codes ||
+                                          (const void*) st.idx_pooled == (const void*) st.sealkv.mid_v_codes))) {
+                        err = "verify: indexer pooled keys must stay FP32";
+                        idx_fp32_ok = false;
+                        return;
+                    }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
@@ -2117,6 +2131,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     idx_append(side_);
                     idx_query(side_);
                     idx_select(side_);
+                    if (!idx_fp32_ok) return false;
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
@@ -2158,6 +2173,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
+                    } else if (st.kv_sealkv) {
+                        st.sealkv.qsa_layer = (int) qi;
+                        for (int t = tb; t < te; ++t)
+                            sealkv_append_step(st.sealkv, kcur_ + t * NKV * HD, vcur_ + t * NKV * HD,
+                                               step_ + t * kStepCount, cs);
+                        if (strata::kernels::sealkv_ablate() != 0)
+                            kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b, kStepCount,
+                                               kc_b, vc_b, (int) (NKV * HD), n, s, cs, nullptr);
                     } else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
@@ -2179,6 +2202,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
+                    } else if (st.kv_sealkv) {
+                        st.sealkv.qsa_layer = (int) qi;
+                        sealkv_append_step(st.sealkv, kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, step_t, cs);
+                        if (strata::kernels::sealkv_ablate() != 0)
+                            kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
+                                              kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, nullptr);
                     } else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
@@ -2278,7 +2307,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else {
                 if (!sidem) idx_select(cs);
-                else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                if (!idx_fp32_ok) return false;
+                if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                     err = "verify: the indexer's branch could not join";
                     return false;
                 }
@@ -2294,7 +2324,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                if (st.kv_sealkv) {
+                    if (strata::kernels::sealkv_ablate() != 1)
+                        sealkv_rotate_q(qcur_ + tb * NH * HD, (int) (n * NH), (int) qi, cs);
+                    if (strata::kernels::sealkv_ablate() != 0) {
+                        qsa_sealkv_ablate_attn_batch(qcur_ + tb * NH * HD, st.sealkv, st.k_q, st.v_q, st.k_scale,
+                                                     st.v_scale, st.page_table, sel_ + (size_t) tb * cap_,
+                                                     step_ + tb * kStepCount, cap_, s, attn_ + tb * NH * HD, n, cs);
+                    } else {
+                        qsa_sealkv_k4v4_attn_batch(qcur_ + tb * NH * HD, st.sealkv, sel_ + (size_t) tb * cap_,
+                                                   step_ + tb * kStepCount, cap_, s, attn_ + tb * NH * HD, n, cs);
+                    }
+                    if (strata::kernels::sealkv_ablate() != 2)
+                        sealkv_unrotate_o(attn_ + tb * NH * HD, (int) (n * NH), (int) qi, cs);
+                    // Seal only after accept: speculative window tokens must not enter a BMS block.
+                } else if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
@@ -2302,7 +2346,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
                 stamp(l, 13, grp);
-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                if (!st.kv_sealkv && (st.kv_rot || st.kv_hybrid)) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -2316,6 +2360,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                if (strata::decode_profile::enabled())
+                    strata::decode_profile::add_qsa(strata::decode_profile::now_ms() - qsa_host_t0);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -3013,7 +3059,16 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
-    if (exec_t != nullptr) return true;
+    if (exec_t != nullptr) {
+        strata::decode_profile::graph_window(true, T);
+        return true;
+    }
+    strata::decode_profile::graph_window(false, T);
+    if (ss_->qsa_states != nullptr && ss_->qsa_alloc > 0 && ss_->qsa_states[ss_->qsa_primary()].kv_sealkv &&
+        !strata::kernels::qsa_sealkv_k4v4_prepare(shapes_of(*g_))) {
+        err = "verify: SealKV split scratch warmup failed";
+        return false;
+    }
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -3191,14 +3246,20 @@ bool Verifier::capture(int T, std::string& err) {
 }
 
 bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr) return true;
+    if (commit_exec_ != nullptr) {
+        strata::decode_profile::graph_commit(true);
+        return true;
+    }
+    strata::decode_profile::graph_commit(false);
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const int64_t gdn_state_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_layer_bytes = strata::kernels::gdn_layer_state_bytes(
+        gdn_state_elems, (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1));
+    const uint64_t gdn_floats = gdn_layer_bytes / 4;  // commit stride is in float units only on the fp32 path
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -3230,7 +3291,7 @@ bool Verifier::capture_commit(std::string& err) {
             if (!norms_ok) ok = false;
             else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
-                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                    strata::kernels::gdn_layer_state_at(ss.gdn_state, gdn_index - ss.gdn_ord0, gdn_layer_bytes), (int64_t) gdn_floats,
                     (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
@@ -3272,10 +3333,11 @@ bool Verifier::capture_commit(std::string& err) {
             } else if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* state = strata::kernels::gdn_layer_state_at(ss.gdn_state, gdn_index - ss.gdn_ord0, gdn_layer_bytes);
+                float* conv = strata::kernels::gdn_conv_state_at(state, gdn_state_elems);
                 const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
+                strata::kernels::gdn_fp16sr_bind((int) l, (int) last_pos0_);
                 gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C, (int) C, gate_L_ + (size_t) gdn_index * MT * HV,
                                     beta_L_ + (size_t) gdn_index * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
@@ -3812,6 +3874,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     trace_ev("SYNC", -1, -1, 0);
     { static const bool k0print = std::getenv("STRATA_K0SYNC_PRINT") != nullptr; if (k0print) { double tb = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6; std::fprintf(stderr, "K0-SYNC-BEFORE %.3f\n", tb); } }
+    strata::decode_profile::sync("verify.run");
     const cudaError_t se = cudaStreamSynchronize(cs_);
     { static const bool k0print = std::getenv("STRATA_K0SYNC_PRINT") != nullptr; if (k0print) { double ta = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6; std::fprintf(stderr, "K0-SYNC-AFTER %.3f se=%s\n", ta, cudaGetErrorString(se)); } }
     trace_ev("SYNCED", -1, -1, (int64_t) se);
@@ -3825,6 +3888,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
+        strata::decode_profile::sync("verify.copy");
         cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
         copy_used_ = false;
     }
@@ -4105,12 +4169,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
+    const double commit_host_t0 = strata::decode_profile::enabled() ? strata::decode_profile::now_ms() : 0.0;
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse()) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
+        strata::decode_profile::commit_skipped();
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
@@ -4140,6 +4206,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
         if (!g_commit_async || next_ != nullptr) {
+            strata::decode_profile::sync("verify.commit");
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -4154,7 +4221,24 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (ss_ != nullptr && ss_->qsa_states != nullptr && g_ != nullptr) {
+        const int committed = (int) (last_pos0_ + n_keep);
+        // --spec 0: the one-token window already stored pos + 1. A rejected draft window
+        // (--spec 2, n_keep < last_t_) still has to publish the accepted length.
+        const bool device_committed_current = last_t_ == 1 && n_keep == 1;
+        for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
+            QsaState& st = ss_->qsa_states[qi];
+            if (!st.kv_sealkv) continue;
+            if (device_committed_current)
+                strata::kernels::sealkv_note_committed(st.sealkv, committed);
+            else
+                strata::kernels::sealkv_set_committed(st.sealkv, committed, cs_);
+            strata::kernels::sealkv_seal_ready(st.sealkv, nullptr, cs_);
+        }
+    }
     ms_commit += ms_since(t0);
+    if (strata::decode_profile::enabled())
+        strata::decode_profile::add_commit(strata::decode_profile::now_ms() - commit_host_t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }
 
@@ -4226,6 +4310,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+    if (ss_ != nullptr && ss_->qsa_states != nullptr && ss_->qsa_alloc > 0 &&
+        ss_->qsa_states[ss_->qsa_primary()].kv_sealkv &&
+        !strata::kernels::qsa_sealkv_k4v4_prepare(shapes_of(*g_))) {
+        err = "verify: SealKV split scratch warmup failed";
+        return false;
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -4265,8 +4355,10 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
     const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const int64_t gdn_state_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_layer_bytes = strata::kernels::gdn_layer_state_bytes(
+        gdn_state_elems, (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1));
+    const uint64_t gdn_floats = gdn_layer_bytes / 4;  // commit stride is in float units only on the fp32 path
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -4299,8 +4391,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
-                    float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    float* state = strata::kernels::gdn_layer_state_at(sx.gdn_state, gdn_index - sx.gdn_ord0, gdn_layer_bytes);
+                    float* conv = strata::kernels::gdn_conv_state_at(state, gdn_state_elems);
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
                     if (gdn_groups_on && one_row) {
@@ -4311,6 +4403,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                         ++gg.n;
                         continue;
                     }
+                    strata::kernels::gdn_fp16sr_bind((int) l, (int) last_pos0_);
                     gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C,
                                         gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
                                         beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
@@ -4418,8 +4511,10 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
     const int64_t R = dc_rows_, CB = 2 + MT, nQ = g.n_qsa_layers();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const int64_t gdn_state_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_layer_bytes = strata::kernels::gdn_layer_state_bytes(
+        gdn_state_elems, (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1));
+    const uint64_t gdn_floats = gdn_layer_bytes / 4;  // commit stride is in float units only on the fp32 path
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const bool ple = ss_->ple.ready() && ple_stage();
@@ -4492,11 +4587,12 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
-                        float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* state = strata::kernels::gdn_layer_state_at(sx.gdn_state, gdn_index - sx.gdn_ord0, gdn_layer_bytes);
+                        float* conv = strata::kernels::gdn_conv_state_at(state, gdn_state_elems);
                         const int64_t row = gdn_index * R + hbase + first;
                         gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
                         // z only feeds the norm's output, which the commit discards (y_dummy_): the window scratch will do
+                        strata::kernels::gdn_fp16sr_bind((int) l, (int) last_pos0_);
                         gdn_step_norm_multi(state, dc_h_ + (size_t) row * C, (int) C, dc_gate_ + (size_t) row * HV,
                                             dc_beta_ + (size_t) row * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_dummy_ + (size_t) first * ZV,
@@ -5267,6 +5363,7 @@ bool Verifier::copy_logits(int t, float* host) const {
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    strata::decode_profile::memcpy_sync();
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }

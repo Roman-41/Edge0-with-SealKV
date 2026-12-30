@@ -15,3 +15,4 @@ describe the upstream product, so parts of them refer to files that are not in t
   the second card's flags.
 - Reporting a security issue: [SECURITY.md](SECURITY.md).
 - Contributing: [the repository guide](../CONTRIBUTING.md).
+- SealKV KV-cache quantization in this fork: [`--kv sealkv_k4v4`](../SEALKV.md).

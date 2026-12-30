@@ -309,6 +309,29 @@ std::vector<int32_t> ref_select(const std::vector<double>& scores, int64_t n_kv,
     return idx;
 }
 
+/// The kernel's total order: NaN ranks last, -0.0 equals +0.0, then IEEE magnitude, ties by index.
+uint32_t host_order_key(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    uint32_t b = 0;
+    std::memcpy(&b, &v, 4);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+std::vector<int32_t> ref_select_ordered(const std::vector<float>& scores, int64_t n_kv, int64_t top_k) {
+    std::vector<int32_t> idx((size_t) n_kv);
+    for (int64_t j = 0; j < n_kv; ++j) idx[(size_t) j] = (int32_t) j;
+    const int64_t width = std::min<int64_t>(n_kv, top_k + REF_R - 1);
+    std::stable_sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
+        const uint32_t ka = host_order_key(scores[(size_t) a]), kb = host_order_key(scores[(size_t) b]);
+        if (ka != kb) return ka > kb;
+        return a < b;
+    });
+    idx.resize((size_t) width);
+    std::sort(idx.begin(), idx.end());
+    return idx;
+}
+
 /// `ref/qsa.py::qsa_attend` over an EXPLICIT selected set, reading K/V from whichever table the caller passes
 /// so that one piece of code runs on the f64 keys and on the fp16 cache's exact f32 values.
 std::vector<double> ref_attend(const std::vector<double>& q, int64_t n_head, int64_t n_head_kv, int64_t head_dim,
@@ -532,6 +555,61 @@ int main(int argc, char** argv) {
                 std::to_string(gm) + " wrong bits");
     }
 
+    // kv_gather holes: cell = -1 and page_table[p] = -1 must write zeros and must not read the pool.
+    {
+        strata::kernels::QsaShapes Sc = S;
+        Sc.page_size = 4;
+        const int64_t n_pages = 2;
+        const size_t pool_n = (size_t) n_pages * NKV * Sc.page_size * HD;
+        Dev<uint16_t> dk(pool_n), dv(pool_n);
+        std::vector<uint16_t> fill(pool_n, 0x3c00);   // 1.0 in fp16, so a missed hole is visible
+        dk.put(fill);
+        dv.put(fill);
+        // Identity table first so cells 0..3 land on physical page 0; page 1 is then marked absent.
+        std::vector<int32_t> table = {0, 1};
+        Dev<int32_t> dtab;
+        dtab.put(table);
+        for (int64_t t = 0; t < 4; ++t)
+            strata::kernels::kv_append(dk.p, dv.p, dtab.p, t, dkcur_all.p + (size_t) t * NKV * HD,
+                                       dvcur_all.p + (size_t) t * NKV * HD, Sc, nullptr);
+        table[1] = -1;
+        dtab.put(table);
+        const std::vector<int32_t> hole_ids = {0, 1, 4, -1, 5};
+        Dev<int32_t> dids;
+        dids.put(hole_ids);
+        const size_t scr_n = hole_ids.size() * (size_t) (NKV * HD);
+        Dev<uint16_t> dks(scr_n), dvs(scr_n);
+        std::vector<uint16_t> poison(scr_n, 0x7c00);
+        dks.put(poison);
+        dvs.put(poison);
+        strata::kernels::kv_gather(dk.p, dv.p, dtab.p, dids.p, (int64_t) hole_ids.size(), Sc, dks.p, dvs.p,
+                                   nullptr);
+        const std::vector<uint16_t> gk = dks.get(scr_n), gv = dvs.get(scr_n);
+        const std::vector<uint16_t> hk = dk.get(pool_n), hv = dv.get(pool_n);
+        int hole_bad = 0, live_bad = 0;
+        for (size_t j = 0; j < hole_ids.size(); ++j) {
+            const int32_t cell = hole_ids[j];
+            const bool hole = cell < 0 || table[(size_t) (cell / Sc.page_size)] < 0;
+            for (int64_t h = 0; h < NKV; ++h)
+                for (int64_t d = 0; d < HD; ++d) {
+                    const size_t dst = (size_t) (j * NKV + h) * HD + d;
+                    if (hole) {
+                        if (gk[dst] != 0 || gv[dst] != 0) ++hole_bad;
+                    } else {
+                        const int64_t row = ((int64_t) table[(size_t) (cell / Sc.page_size)] * NKV + h) *
+                                                Sc.page_size +
+                                            (cell % Sc.page_size);
+                        if (gk[dst] != hk[(size_t) row * HD + d] || gv[dst] != hv[(size_t) row * HD + d])
+                            ++live_bad;
+                    }
+                }
+        }
+        require("kv_gather writes zeros for cell = -1 and page_table[p] = -1", hole_bad == 0,
+                std::to_string(hole_bad) + " nonzero hole bits");
+        require("  live cells stay BIT-EXACT beside the holes", live_bad == 0,
+                std::to_string(live_bad) + " wrong bits");
+    }
+
     // ================= 2. indexer_key_append =================
     const int64_t NT = 10;                           // 2 complete blocks + a 2-cell tail
     // The cells sit at POSITIONS 100..109, not at 0..9: `QsaCache.pos` is what the reference rotates by,
@@ -589,10 +667,36 @@ int main(int argc, char** argv) {
         // (a) the spare slot: BIT-EXACT, because rope at position 0 is the identity in both (cos = 1, sin = 0
         //     exactly), so the residual the pooled rows carry from the f32 rope cannot appear here.
         int dead_bad = 0;
-        for (int64_t d = 0; d < IDXD; ++d)
-            if (got_dead[(size_t) d] != (float) want[(size_t) n_bid * IDXD + d]) ++dead_bad;
+        for (int64_t d = 0; d < IDXD; ++d) {
+            const float wf = (float) want[(size_t) n_bid * IDXD + d];
+            if (std::memcmp(&got_dead[(size_t) d], &wf, 4) != 0) ++dead_bad;
+        }
         require("the spare slot's key (rms_norm of cell 0) is BIT-EXACT", dead_bad == 0,
                 std::to_string(dead_bad) + " of " + std::to_string(IDXD) + " wrong");
+        {
+            Dev<float> dpooled2(pooled_n), ddead2((size_t) IDXD), dtail2((size_t) (R - 1) * IDXD);
+            Dev<int32_t> dblockpos2(1), dpos2(1);
+            check(cudaMemset(dpooled2.p, 0, pooled_n * 4), "zero pooled");
+            check(cudaMemset(ddead2.p, 0, (size_t) IDXD * 4), "zero dead");
+            check(cudaMemset(dtail2.p, 0, (size_t) (R - 1) * IDXD * 4), "zero tail");
+            check(cudaMemset(dblockpos2.p, 0, 4), "zero block_pos");
+            strata::kernels::QsaIndexerBuffers bufs2{dtail2.p, ddead2.p, dpooled2.p, dblockpos2.p};
+            Dev<float> draw2((size_t) IDXD);
+            for (int64_t t = 0; t < NT; ++t) {
+                check(cudaMemcpy(draw2.p, &raw_flat[(size_t) t * IDXD], (size_t) IDXD * 4,
+                                 cudaMemcpyHostToDevice),
+                      "raw2");
+                const int32_t tpos = (int32_t) t;
+                check(cudaMemcpy(dpos2.p, &tpos, 4, cudaMemcpyHostToDevice), "pos2");
+                strata::kernels::indexer_key_append(draw2.p, dpos2.p, POS_BASE, dw_kn.p, EPS, bufs2, S,
+                                                    dcos.p, dsin.p, nullptr);
+            }
+            const std::vector<float> got2 = dpooled2.get(pooled_n), dead2 = ddead2.get((size_t) IDXD);
+            require("indexer_key_append dead is BIT-IDENTICAL across two runs",
+                    std::memcmp(got_dead.data(), dead2.data(), got_dead.size() * 4) == 0);
+            require("indexer_key_append pooled is BIT-IDENTICAL across two runs",
+                    std::memcmp(got.data(), got2.data(), got.size() * 4) == 0);
+        }
         require("the spare slot is at row n_bid and nowhere else", n_bid == 2,
                 "10 cells / r=4 -> 2 complete blocks");
 
@@ -753,6 +857,47 @@ int main(int argc, char** argv) {
         sep_scores("dropping the relu is observable", a6);
         Alt a7; a7.use_bias = false;
         sep_scores("dropping the per-block bias is observable", a7);
+
+        // n_bid at the edge of max_blocks: the spare row is the LAST allocated pooled row.
+        {
+            const int64_t edge_n = NT;
+            const int64_t edge_bid = edge_n / R;
+            const int64_t edge_blocks = edge_bid + 1;
+            require("n_bid sits on the last legal max_blocks row", edge_blocks == edge_bid + 1,
+                    "max_blocks = n_bid + 1");
+            Dev<float> dp_edge, dqi_edge, db_edge, dsc_edge;
+            dp_edge.put(got_pooled);
+            dqi_edge.put(q_idx);
+            db_edge.put(bias);
+            dsc_edge.alloc((size_t) edge_n);
+            std::vector<int32_t> step_h(strata::kernels::kStepCount);
+            strata::kernels::qsa_step_fill(step_h.data(), edge_n - 1, S);
+            Dev<int32_t> dstep;
+            dstep.put(step_h);
+            strata::kernels::qsa_index_step(dp_edge.p, dqi_edge.p, db_edge.p, S, dstep.p, edge_blocks,
+                                            dsc_edge.p, nullptr);
+            const std::vector<float> edge_got = dsc_edge.get((size_t) edge_n);
+            const std::vector<double> edge_want =
+                ref_indexer_scores(p64, edge_bid, q_idx64, IDXN, IDXD, bias, edge_n, Alt{});
+            double edge_worst = 0;
+            for (int64_t j = 0; j < edge_n; ++j) {
+                const int64_t cb = std::min(j / R, edge_bid);
+                double terms = std::fabs((double) bias[(size_t) cb]);
+                if (cb == edge_bid && edge_n % R != 0) terms += 1e9;
+                for (int64_t h = 0; h < IDXN; ++h) {
+                    double dot = 0;
+                    for (int64_t d = 0; d < IDXD; ++d)
+                        dot += p64[(size_t) cb * IDXD + d] * q_idx64[(size_t) h * IDXD + d];
+                    terms += std::fabs(dot);
+                }
+                edge_worst = std::max(edge_worst, rel_terms(edge_want[(size_t) j], (double) edge_got[(size_t) j],
+                                                            terms));
+            }
+            report("qsa_index at n_bid = max_blocks - 1", edge_worst, "rel/Sum|terms|");
+            require("qsa_index at the max_blocks edge stays within 1e-6", edge_worst <= 1e-6);
+            require("  incomplete tail still carries +1e9f at that edge",
+                    edge_got[8] > 1e8f && edge_got[9] > 1e8f && edge_got[7] < 1e8f);
+        }
     }
 
     // Causal decode's incomplete tail must survive even when its dot-product score
@@ -885,6 +1030,50 @@ int main(int argc, char** argv) {
             for (int64_t j = 1; j < 2052; ++j) if (sc[(size_t) j] < sc[(size_t) argmin]) argmin = j;
             require("  ...exactly one cell is dropped, and it is the smallest score",
                     missing == 1 && !kept[(size_t) argmin], std::to_string(missing) + " dropped");
+        }
+
+        auto one_ordered = [&](const std::string& name, int64_t n_kv) {
+            dsc.put(std::vector<float>(sc.begin(), sc.begin() + n_kv));
+            strata::kernels::topk_512(dsc.p, n_kv, S, CAP, dids.p, nullptr);
+            const int64_t width = strata::kernels::qsa_selection_width(n_kv, S);
+            const std::vector<int32_t> g = dids.get((size_t) width);
+            const std::vector<int32_t> want =
+                ref_select_ordered(std::vector<float>(sc.begin(), sc.begin() + n_kv), n_kv, TOPK);
+            const bool ok = g == want;
+            require(name, ok, std::to_string(width) + " ids");
+            if (!ok) {
+                for (size_t i = 0; i < std::min(g.size(), want.size()); ++i)
+                    if (g[i] != want[i]) {
+                        std::printf("    first difference at %zu: got %d, want %d\n", i, g[i], want[i]);
+                        break;
+                    }
+            }
+            return g;
+        };
+
+        std::fill(sc.begin(), sc.begin() + MAXC, 0.25f);
+        one_ordered("topk_512 with 32768 EQUAL scores", MAXC);
+
+        for (int64_t j = 0; j < 5000; ++j) sc[(size_t) j] = rnd(1.0);
+        sc[0] = std::nanf("");
+        sc[17] = std::nanf("");
+        sc[2048] = std::nanf("");
+        sc[4999] = std::nanf("");
+        one_ordered("topk_512 with NaN scores (NaN ranks last)", 5000);
+
+        for (int64_t j = 0; j < 5000; ++j) sc[(size_t) j] = (j % 2 == 0) ? 0.0f : -0.0f;
+        sc[10] = 1.0f;
+        sc[11] = 2.0f;
+        sc[12] = -3.0f;
+        one_ordered("topk_512 with -0.0f tied against +0.0f", 5000);
+
+        for (int64_t n : {(int64_t) 1, (int64_t) 2048, (int64_t) 2051}) {
+            for (int64_t j = 0; j < n; ++j) sc[(size_t) j] = (j % 3 == 0) ? -0.0f : rnd(1.0);
+            const std::vector<int32_t> g = one_ordered(
+                std::string("topk_512 width >= n_kv at n_kv = ") + std::to_string(n), n);
+            bool ident = (int64_t) g.size() == n;
+            for (int64_t j = 0; j < n && ident; ++j) if (g[(size_t) j] != j) ident = false;
+            require("  ...identity ids 0..n_kv-1", ident);
         }
     }
 
@@ -1209,6 +1398,76 @@ int main(int argc, char** argv) {
         bool allz = true;
         for (float x : got) if (x != 0.0f) allz = false;
         require("an EMPTY selection gives a zero attention, not a NaN", allz, "all 6144 elements zero");
+
+        Dev<float> dwt0((size_t) NH);
+        dattn.put(std::vector<float>((size_t) NH * HD, 7.0f));
+        strata::kernels::qsa_attend(dq.p, nullptr, nullptr, 0, S, dattn.p, dwt0.p, nullptr);
+        const std::vector<float> got_w = dattn.get((size_t) NH * HD);
+        bool allz_w = true;
+        for (float x : got_w) if (x != 0.0f) allz_w = false;
+        require("n_ids = 0 with weights != nullptr is still a zero attention", allz_w,
+                "all 6144 elements zero");
+    }
+
+    // ================= 7b. qsa_attend at n_ids = 2051, with and without weights =================
+    {
+        const int64_t N = 2051;
+        std::vector<float> qv((size_t) NH * HD), kf((size_t) N * NKV * HD), vf((size_t) N * NKV * HD);
+        for (auto& x : qv) x = rnd(1.0);
+        for (auto& x : kf) x = rnd(1.0);
+        for (auto& x : vf) x = rnd(1.0);
+        std::vector<uint16_t> kbits(kf.size()), vbits(vf.size());
+        std::vector<std::vector<double>> k16((size_t) N), v16((size_t) N);
+        for (int64_t j = 0; j < N; ++j) {
+            k16[(size_t) j].resize((size_t) (NKV * HD));
+            v16[(size_t) j].resize((size_t) (NKV * HD));
+            for (int64_t i = 0; i < NKV * HD; ++i) {
+                const size_t src = (size_t) j * NKV * HD + i;
+                kbits[src] = f16_from_f32(kf[src]);
+                vbits[src] = f16_from_f32(vf[src]);
+                k16[(size_t) j][(size_t) i] = (double) f32_from_f16(kbits[src]);
+                v16[(size_t) j][(size_t) i] = (double) f32_from_f16(vbits[src]);
+            }
+        }
+        std::vector<int32_t> attend_ids((size_t) N);
+        for (int64_t j = 0; j < N; ++j) attend_ids[(size_t) j] = (int32_t) j;
+        const std::vector<double> q64 = as_d(qv);
+        std::vector<double> want_w;
+        const std::vector<double> want = ref_attend(q64, NH, NKV, HD, attend_ids, k16, v16, Alt{}, &want_w);
+
+        Dev<float> dq, dattn((size_t) NH * HD), dwt((size_t) NH * N);
+        dq.put(qv);
+        Dev<uint16_t> dks, dvs;
+        dks.put(kbits);
+        dvs.put(vbits);
+
+        strata::kernels::qsa_attend(dq.p, dks.p, dvs.p, N, S, dattn.p, nullptr, nullptr);
+        const std::vector<double> got_now = as_d(dattn.get((size_t) NH * HD));
+        double num = 0, den = 0;
+        for (size_t i = 0; i < got_now.size(); ++i) {
+            num += std::fabs(got_now[i] - want[i]);
+            den += std::fabs(want[i]);
+        }
+        report("qsa_attend n_ids = 2051, weights == nullptr", num / den, "rel");
+        require("qsa_attend n_ids = 2051 without weights stays within 1e-5", num / den <= 1e-5);
+
+        strata::kernels::qsa_attend(dq.p, dks.p, dvs.p, N, S, dattn.p, dwt.p, nullptr);
+        const std::vector<double> got_w = as_d(dattn.get((size_t) NH * HD));
+        const std::vector<double> wts = as_d(dwt.get((size_t) NH * N));
+        num = den = 0;
+        for (size_t i = 0; i < got_w.size(); ++i) {
+            num += std::fabs(got_w[i] - want[i]);
+            den += std::fabs(want[i]);
+        }
+        report("qsa_attend n_ids = 2051, weights != nullptr", num / den, "rel");
+        require("qsa_attend n_ids = 2051 with weights stays within 1e-5", num / den <= 1e-5);
+        double wnum = 0, wden = 0;
+        for (size_t i = 0; i < wts.size(); ++i) {
+            wnum += std::fabs(wts[i] - want_w[i]);
+            wden += std::fabs(want_w[i]);
+        }
+        report("  returned weights vs the reference", wnum / wden, "rel");
+        require("  weights at n_ids = 2051 stay within 1e-5", wnum / wden <= 1e-5);
     }
 
     // ================= 8. --bench: what one QSA layer costs at 32K of context =================
