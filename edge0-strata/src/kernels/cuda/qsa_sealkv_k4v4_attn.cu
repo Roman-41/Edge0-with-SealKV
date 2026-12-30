@@ -1,12 +1,12 @@
-// Optimized fused QSA sparse attention over SealKV K4V4 pools for sm_120 (RTX 5080).
-// Drop-in replacement for src/kernels/cuda/qsa_sealkv_k4v4_attn.cu:
+// Optimized fused QSA sparse attention over SealKV K4V4 pools.
+// sm_89 (RTX 4080, 76 SMs) and sm_120 (RTX 5080, 84 SMs):
 // - 8 KiB FP16 trellis LUT cooperatively loaded from global L2 into __shared__ memory
 // - 1 warp = 32 lanes x 8 dims; lane-transposed [8][32] smem layout (zero bank conflicts)
 // - 128 B trellis codes loaded as coalesced uint32_t + __shfl_up_sync sliding 12-bit window
 // - BF16 sink/window loaded via coalesced uint4; MeanRecord loaded via coalesced uint32_t
 // - 4 warps decode 4 tokens in parallel and share KV across all 12 Q-heads (GQA=12)
 // - True BMS factorization (qk_mean cached per block j, block_alpha flushed once per block)
-// - Split-KV across up to 42 splits for small n_q (fills all 84 SMs on decode/verify)
+// - Split-KV fills the device SM count: up to 38 splits on RTX 4080, 42 on RTX 5080
 #include "strata/kernels/kv_sealkv.hpp"
 
 #include <cuda_bf16.h>
@@ -40,7 +40,8 @@ constexpr int kMaxDevs = 64;
 constexpr float kAttnScale = 0.0625f;  // rsqrtf(256.f), exact in IEEE 754 FP32
 
 // Exact shared memory footprint: 8192 + 1024 + 1024 + 4096 + 4096 = 18432 B (18.0 KiB).
-// Fits inside default 48 KiB static smem/block and allows up to 5 blocks/SM in 102400 B.
+// Fits the 48 KiB static smem/block limit on sm_89 and sm_120. Ada sm_89 has 100 KiB
+// shared memory per SM (99 KiB per block), so 5 blocks/SM still fit.
 struct __align__(16) SmemLayout {
     uint16_t lut[4096];                    // 8192 B
     float mu_k[kElPerLane][32];            // 1024 B (bank-conflict-free: [k][lane])
@@ -58,6 +59,35 @@ int current_dev_idx() {
     int dev = 0;
     cudaGetDevice(&dev);
     return (dev >= 0 && dev < kMaxDevs) ? dev : 0;
+}
+
+// SM count is fixed for the process. Query it before CUDA graph capture so
+// num_splits stays a launch-time constant. RTX 4080 reports 76, RTX 5080 reports 84.
+int g_sm_count[kMaxDevs] = {};
+
+int device_sm_count(int di) {
+    if (di >= 0 && di < kMaxDevs && g_sm_count[di] > 0) return g_sm_count[di];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceProp prop{};
+    int sm = 0;
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) sm = prop.multiProcessorCount;
+    if (sm <= 0) sm = 76;
+    if (di >= 0 && di < kMaxDevs) g_sm_count[di] = sm;
+    return sm;
+}
+
+// Same fill rule as the RTX 5080 kernel: one block per SM when n_q is small.
+// max_splits = sm/2 because the unsplit grid already has n_head_kv = 2 blocks per query.
+int sealkv_num_splits(int n_q, int n_head_kv, int sm) {
+    if (n_q <= 0 || n_head_kv <= 0 || sm <= 0) return 1;
+    const int total_kv_q = n_q * n_head_kv;
+    const int max_splits = sm / 2;
+    if (max_splits < 2 || total_kv_q >= max_splits) return 1;
+    int num_splits = (sm + total_kv_q - 1) / total_kv_q;
+    if (num_splits > max_splits) num_splits = max_splits;
+    if (num_splits < 2) num_splits = 1;
+    return num_splits;
 }
 
 bool ensure_lut_dev(int di, bool capturing) {
@@ -826,14 +856,10 @@ void qsa_sealkv_k4v4_attn_batch(const float* q, const SealKVPool& pool, const in
     const int group_size = (int) (s.n_head / s.n_head_kv);
 
     if (group_size == kGqaFast) {
-        // Choose num_splits from launch-time constants (n_q, n_head_kv, cap) only: CUDA graph safe.
+        // Choose num_splits from launch-time constants (n_q, n_head_kv, cap, SM count) only:
+        // CUDA graph safe. RTX 4080: 76 SMs, max 38 splits. RTX 5080: 84 SMs, max 42 splits.
         int num_splits = 1;
-        if (cap >= 128 && n_q * (int) s.n_head_kv < 42) {
-            const int total_kv_q = n_q * (int) s.n_head_kv;
-            num_splits = (84 + total_kv_q - 1) / total_kv_q;
-            if (num_splits > 42) num_splits = 42;
-            if (num_splits < 2) num_splits = 1;
-        }
+        if (cap >= 128) num_splits = sealkv_num_splits(n_q, (int) s.n_head_kv, device_sm_count(di));
 
         if (num_splits > 1) {
             const size_t n_ml = (size_t) n_q * (size_t) s.n_head * (size_t) num_splits;
@@ -905,12 +931,10 @@ bool qsa_sealkv_k4v4_prepare(const QsaShapes& s) {
     if (!sealkv_ablate_prepare()) return false;
     const int di = current_dev_idx();
     if (!ensure_lut_dev(di, false)) return false;
+    const int sm = device_sm_count(di);
     size_t need = 0;
     for (int n_q = 1; n_q <= 20; ++n_q) {
-        if (n_q * (int) s.n_head_kv >= 42) break;
-        const int total_kv_q = n_q * (int) s.n_head_kv;
-        int num_splits = (84 + total_kv_q - 1) / total_kv_q;
-        if (num_splits > 42) num_splits = 42;
+        const int num_splits = sealkv_num_splits(n_q, (int) s.n_head_kv, sm);
         if (num_splits < 2) continue;
         const size_t n_ml = (size_t) n_q * (size_t) s.n_head * (size_t) num_splits;
         const size_t off_m = (n_ml * kHeadDim + 3u) & ~size_t(3u);
@@ -923,8 +947,8 @@ bool qsa_sealkv_k4v4_prepare(const QsaShapes& s) {
     static bool logged_prepare = false;
     if (!logged_prepare) {
         logged_prepare = true;
-        std::fprintf(stderr, "qsa_sealkv_k4v4_prepare: dev=%d alloc=%zu B need_max=%zu B\n",
-                     di, g_part_cap[di], need);
+        std::fprintf(stderr, "qsa_sealkv_k4v4_prepare: dev=%d sm=%d max_splits=%d alloc=%zu B need_max=%zu B\n",
+                     di, sm, sm / 2, g_part_cap[di], need);
     }
     return true;
 }

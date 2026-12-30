@@ -295,10 +295,17 @@ static std::vector<int32_t> partial_unsorted_ids(int N) {
 }
 
 static int expected_splits(int n_q) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceProp prop{};
+    int sm = 84;
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.multiProcessorCount > 0)
+        sm = prop.multiProcessorCount;
     const int total_kv_q = n_q * 2;
-    if (total_kv_q >= 42) return 1;
-    int num_splits = (84 + total_kv_q - 1) / total_kv_q;
-    if (num_splits > 42) num_splits = 42;
+    const int max_splits = sm / 2;
+    if (max_splits < 2 || total_kv_q >= max_splits) return 1;
+    int num_splits = (sm + total_kv_q - 1) / total_kv_q;
+    if (num_splits > max_splits) num_splits = max_splits;
     if (num_splits < 2) num_splits = 1;
     return num_splits;
 }

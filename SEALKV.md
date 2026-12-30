@@ -31,3 +31,11 @@ Example decode flags used in the reports:
 | [docs/prefill_cpp_sealkv_diff.txt](docs/prefill_cpp_sealkv_diff.txt) | Prefill path changes for SealKV subchunks |
 
 The measurements were taken on an NVIDIA GeForce RTX 5080 with Edge0-145B-NVFP4. They are not a substitute for a run on another card.
+
+RTX 4080 (SM-89, 76 SMs) uses the same SealKV kernels. Split-KV reads the device SM count, so decode fills 76 SMs instead of the 84 SMs of the RTX 5080. Build that card with `-DCMAKE_CUDA_ARCHITECTURES=89`, then run:
+
+```
+python edge0-strata/tools/run_sealkv_rtx4080_tests.py
+```
+
+The script checks that the GPU is an RTX 4080, builds the SealKV tests for SM-89, and writes `sealkv_rtx4080_report.txt`.

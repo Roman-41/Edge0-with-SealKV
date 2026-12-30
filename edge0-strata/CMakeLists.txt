@@ -1459,9 +1459,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(gdn_chunk_parity PROPERTIES SKIP_RETURN_CODE 77)
 
     # v100/gdn-chunk: the micro benchmark (CUDA events, real GDN shapes): chunked vs recurrent prompt path.
-    add_executable(gdn_chunk_bench bench/gdn_chunk_bench.cpp)
-    target_include_directories(gdn_chunk_bench PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(gdn_chunk_bench PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/gdn_chunk_bench.cpp")
+      add_executable(gdn_chunk_bench bench/gdn_chunk_bench.cpp)
+      target_include_directories(gdn_chunk_bench PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(gdn_chunk_bench PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    endif()
   endif()
 
   add_executable(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp)
@@ -1580,7 +1582,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # the V100 fusion work: every fused kernel against its unfused pipeline, bitwise, and the before/after
   # CUDA-event timings at decode shapes (`--bench`).  It is a .cu because it carries the unfused reference
   # kernels it compares against.
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/fusions_parity.cu")
     add_executable(fusions_parity bench/micro/fusions_parity.cu)
     target_include_directories(fusions_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(fusions_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

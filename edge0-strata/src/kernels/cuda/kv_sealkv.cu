@@ -1,4 +1,4 @@
-// Optimized SealKV K4V4 pool, fused RHT+append, batched BMS+Viterbi seal (sm_120).
+// Optimized SealKV K4V4 pool, fused RHT+append, batched BMS+Viterbi seal (sm_89 / sm_120).
 // Drop-in replacement for src/kernels/cuda/kv_sealkv.cu.
 // Indexer caches are never touched here.
 //
@@ -55,7 +55,8 @@ constexpr int kVTBW = kVNT / 8;               // 32 words/step
 constexpr int kVecsPerBlock = 64;             // 16 tokens * 2 (K/V) * 2 (heads)
 
 // Up to 7 blocks (448 vectors) per launch covers a full 112-token subchunk in one shot
-// (~14.45 MiB scratch per device, saturates all 84 SMs of RTX 5080).
+// (~14.45 MiB scratch per device). The batch is sized by the 112-token subchunk, so the
+// same launch covers RTX 4080 (76 SMs) and RTX 5080 (84 SMs).
 constexpr int kMaxSealBatchBlocks = 7;
 constexpr int kMaxSealBatchVecs = kMaxSealBatchBlocks * kVecsPerBlock;  // 448
 
